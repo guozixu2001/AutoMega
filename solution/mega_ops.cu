@@ -87,6 +87,16 @@ __device__ float dot_bf16(const float* x, const void* w, int row, int n) {
   return red[0];
 }
 
+__device__ void matvec_grid(float* out, const float* x, const void* w, int out_dim, int in_dim,
+                            cg::grid_group grid) {
+  for (int row = blockIdx.x; row < out_dim; row += gridDim.x) {
+    float v = dot_bf16(x, w, row, in_dim);
+    if (threadIdx.x == 0) out[row] = v;
+    __syncthreads();
+  }
+  grid.sync();
+}
+
 __device__ void rmsnorm(float* out, const float* x, const void* w, int n) {
   __shared__ float red[256];
   float ss = 0.0f;
@@ -148,35 +158,37 @@ __device__ void apply_rope(float* q, float* k, int position) {
   }
 }
 
-__device__ void run_mlp(int layer, const int64_t* ptrs, float* hidden, float* residual,
-                        float* normed, float* gate, float* up) {
-  for (int i = threadIdx.x; i < H; i += blockDim.x) residual[i] = hidden[i];
-  __syncthreads();
+__device__ void run_mlp(int layer, const int64_t* ptrs, cg::grid_group grid, float* hidden,
+                        float* residual, float* normed, float* gate, float* up) {
+  for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < H; i += blockDim.x * gridDim.x) residual[i] = hidden[i];
+  grid.sync();
   rmsnorm(normed, hidden, ptr_at(ptrs, POST_LN + layer), H);
+  grid.sync();
 
   const void* gate_w = ptr_at(ptrs, MLP_GATE + layer);
   const void* up_w = ptr_at(ptrs, MLP_UP + layer);
   const void* down_w = ptr_at(ptrs, MLP_DOWN + layer);
-  for (int j = 0; j < INTER; ++j) {
-    float gv = silu(dot_bf16(normed, gate_w, j, H));
-    float uv = dot_bf16(normed, up_w, j, H);
-    if (threadIdx.x == 0) gate[j] = gv * uv;
-    __syncthreads();
+  matvec_grid(gate, normed, gate_w, INTER, H, grid);
+  matvec_grid(up, normed, up_w, INTER, H, grid);
+  for (int j = blockIdx.x * blockDim.x + threadIdx.x; j < INTER; j += blockDim.x * gridDim.x) {
+    gate[j] = silu(gate[j]) * up[j];
   }
-  for (int i = 0; i < H; ++i) {
-    float v = residual[i] + dot_bf16(gate, down_w, i, INTER);
-    if (threadIdx.x == 0) hidden[i] = v;
-    __syncthreads();
+  grid.sync();
+  matvec_grid(up, gate, down_w, H, INTER, grid);
+  for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < H; i += blockDim.x * gridDim.x) {
+    hidden[i] = residual[i] + up[i];
   }
+  grid.sync();
 }
 
-__device__ void run_linear_layer(int layer, const int64_t* ptrs, int position, float* hidden,
+__device__ void run_linear_layer(int layer, const int64_t* ptrs, cg::grid_group grid, int position, float* hidden,
                                  float* residual, float* normed, float* qkv, float* zbuf,
                                  float* abuf, float* attn, float* mlp_gate, float* mlp_up,
                                  float* conv_cache, float* recurrent_cache) {
-  for (int i = threadIdx.x; i < H; i += blockDim.x) residual[i] = hidden[i];
-  __syncthreads();
+  for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < H; i += blockDim.x * gridDim.x) residual[i] = hidden[i];
+  grid.sync();
   rmsnorm(normed, hidden, ptr_at(ptrs, INPUT_LN + layer), H);
+  grid.sync();
 
   const void* qkv_w = ptr_at(ptrs, LIN_QKV_W + layer);
   const void* z_w = ptr_at(ptrs, LIN_Z + layer);
@@ -188,27 +200,12 @@ __device__ void run_linear_layer(int layer, const int64_t* ptrs, int position, f
   const void* dt_w = ptr_at(ptrs, LIN_DT + layer);
   const void* alog_w = ptr_at(ptrs, LIN_A_LOG + layer);
 
-  for (int j = 0; j < LIN_QKV; ++j) {
-    float v = dot_bf16(normed, qkv_w, j, H);
-    if (threadIdx.x == 0) qkv[j] = v;
-    __syncthreads();
-  }
-  for (int j = 0; j < LIN_V; ++j) {
-    float v = dot_bf16(normed, z_w, j, H);
-    if (threadIdx.x == 0) zbuf[j] = v;
-    __syncthreads();
-  }
-  for (int j = 0; j < LIN_HEADS; ++j) {
-    float bv = dot_bf16(normed, b_w, j, H);
-    float av = dot_bf16(normed, a_w, j, H);
-    if (threadIdx.x == 0) {
-      abuf[j] = bv;
-      abuf[LIN_HEADS + j] = av;
-    }
-    __syncthreads();
-  }
+  matvec_grid(qkv, normed, qkv_w, LIN_QKV, H, grid);
+  matvec_grid(zbuf, normed, z_w, LIN_V, H, grid);
+  matvec_grid(abuf, normed, b_w, LIN_HEADS, H, grid);
+  matvec_grid(abuf + LIN_HEADS, normed, a_w, LIN_HEADS, H, grid);
 
-  if (threadIdx.x == 0) {
+  if (blockIdx.x == 0 && threadIdx.x == 0) {
     float* conv = conv_cache + static_cast<int64_t>(layer) * LIN_QKV * 4;
     for (int c = 0; c < LIN_QKV; ++c) {
     conv[c * 4 + 0] = conv[c * 4 + 1];
@@ -220,10 +217,10 @@ __device__ void run_linear_layer(int layer, const int64_t* ptrs, int position, f
     qkv[c] = silu(v);
     }
   }
-  __syncthreads();
+  grid.sync();
 
   float* state = recurrent_cache + static_cast<int64_t>(layer) * LIN_HEADS * LIN_D * LIN_D;
-  if (threadIdx.x == 0) for (int h = 0; h < LIN_HEADS; ++h) {
+  if (blockIdx.x == 0 && threadIdx.x == 0) for (int h = 0; h < LIN_HEADS; ++h) {
     float qn = 0.0f, kn = 0.0f;
     int qb = h * LIN_D;
     int kb = LIN_V + h * LIN_D;
@@ -251,9 +248,9 @@ __device__ void run_linear_layer(int layer, const int64_t* ptrs, int position, f
       attn[h * LIN_D + v] = o;
     }
   }
-  __syncthreads();
+  grid.sync();
 
-  if (threadIdx.x == 0) for (int h = 0; h < LIN_HEADS; ++h) {
+  if (blockIdx.x == 0 && threadIdx.x == 0) for (int h = 0; h < LIN_HEADS; ++h) {
     int base = h * LIN_D;
     float ss = 0.0f;
     for (int d = 0; d < LIN_D; ++d) ss = fmaf(attn[base + d], attn[base + d], ss);
@@ -262,34 +259,31 @@ __device__ void run_linear_layer(int layer, const int64_t* ptrs, int position, f
       attn[base + d] = attn[base + d] * scale * bf16_to_float(norm_w, d) * silu(zbuf[base + d]);
     }
   }
-  __syncthreads();
-  for (int i = 0; i < H; ++i) {
-    float v = residual[i] + dot_bf16(attn, out_w, i, LIN_V);
-    if (threadIdx.x == 0) hidden[i] = v;
-    __syncthreads();
+  grid.sync();
+  matvec_grid(normed, attn, out_w, H, LIN_V, grid);
+  for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < H; i += blockDim.x * gridDim.x) {
+    hidden[i] = residual[i] + normed[i];
   }
+  grid.sync();
 
-  run_mlp(layer, ptrs, hidden, residual, normed, mlp_gate, mlp_up);
+  run_mlp(layer, ptrs, grid, hidden, residual, normed, mlp_gate, mlp_up);
 }
 
-__device__ void run_full_layer(int layer, const int64_t* ptrs, int position, float* hidden,
+__device__ void run_full_layer(int layer, const int64_t* ptrs, cg::grid_group grid, int position, float* hidden,
                                float* residual, float* normed, float* qkv, float* zbuf,
                                float* attn, float* mlp_gate, float* mlp_up,
                                float* key_cache, float* value_cache) {
-  for (int i = threadIdx.x; i < H; i += blockDim.x) residual[i] = hidden[i];
-  __syncthreads();
+  for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < H; i += blockDim.x * gridDim.x) residual[i] = hidden[i];
+  grid.sync();
   rmsnorm(normed, hidden, ptr_at(ptrs, INPUT_LN + layer), H);
+  grid.sync();
 
   const void* qw = ptr_at(ptrs, FULL_Q + layer);
   const void* kw = ptr_at(ptrs, FULL_K + layer);
   const void* vw = ptr_at(ptrs, FULL_V + layer);
   const void* ow = ptr_at(ptrs, FULL_O + layer);
-  for (int j = 0; j < 2 * FULL_HEADS * HEAD_D; ++j) {
-    float v = dot_bf16(normed, qw, j, H);
-    if (threadIdx.x == 0) qkv[j] = v;
-    __syncthreads();
-  }
-  if (threadIdx.x == 0) {
+  matvec_grid(qkv, normed, qw, 2 * FULL_HEADS * HEAD_D, H, grid);
+  if (blockIdx.x == 0 && threadIdx.x == 0) {
     for (int h = 0; h < FULL_HEADS; ++h) {
       for (int d = 0; d < HEAD_D; ++d) {
         attn[h * HEAD_D + d] = qkv[h * HEAD_D * 2 + d];
@@ -298,31 +292,25 @@ __device__ void run_full_layer(int layer, const int64_t* ptrs, int position, flo
     }
     for (int i = 0; i < 2 * FULL_HEADS * HEAD_D; ++i) qkv[i] = attn[i];
   }
-  __syncthreads();
-  for (int j = 0; j < KV_HEADS * HEAD_D; ++j) {
-    float kv = dot_bf16(normed, kw, j, H);
-    float vv = dot_bf16(normed, vw, j, H);
-    if (threadIdx.x == 0) {
-      zbuf[j] = kv;
-      zbuf[KV_HEADS * HEAD_D + j] = vv;
-    }
-    __syncthreads();
-  }
+  grid.sync();
+  matvec_grid(zbuf, normed, kw, KV_HEADS * HEAD_D, H, grid);
+  matvec_grid(zbuf + KV_HEADS * HEAD_D, normed, vw, KV_HEADS * HEAD_D, H, grid);
   for (int h = 0; h < FULL_HEADS; ++h) rmsnorm_head(qkv, qkv, ptr_at(ptrs, FULL_QN + layer), h * HEAD_D);
   for (int h = 0; h < KV_HEADS; ++h) rmsnorm_head(zbuf, zbuf, ptr_at(ptrs, FULL_KN + layer), h * HEAD_D);
-  if (threadIdx.x == 0) apply_rope(qkv, zbuf, position);
-  __syncthreads();
+  grid.sync();
+  if (blockIdx.x == 0 && threadIdx.x == 0) apply_rope(qkv, zbuf, position);
+  grid.sync();
 
   float* kc = key_cache + static_cast<int64_t>(layer) * MAX_SEQ * KV_HEADS * HEAD_D;
   float* vc = value_cache + static_cast<int64_t>(layer) * MAX_SEQ * KV_HEADS * HEAD_D;
   int pos = position < MAX_SEQ ? position : MAX_SEQ - 1;
-  for (int i = threadIdx.x; i < KV_HEADS * HEAD_D; i += blockDim.x) {
+  for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < KV_HEADS * HEAD_D; i += blockDim.x * gridDim.x) {
     kc[pos * KV_HEADS * HEAD_D + i] = zbuf[i];
     vc[pos * KV_HEADS * HEAD_D + i] = zbuf[KV_HEADS * HEAD_D + i];
   }
-  __syncthreads();
+  grid.sync();
 
-  if (threadIdx.x == 0) for (int h = 0; h < FULL_HEADS; ++h) {
+  if (blockIdx.x == 0 && threadIdx.x == 0) for (int h = 0; h < FULL_HEADS; ++h) {
     int kvh = h / 4;
     float maxv = -INFINITY;
     for (int t = 0; t <= pos; ++t) {
@@ -347,14 +335,14 @@ __device__ void run_full_layer(int layer, const int64_t* ptrs, int position, flo
       zbuf[h * HEAD_D + d] = o * (1.0f / (1.0f + __expf(-qkv[FULL_HEADS * HEAD_D + h * HEAD_D + d])));
     }
   }
-  __syncthreads();
-  for (int i = 0; i < H; ++i) {
-    float v = residual[i] + dot_bf16(zbuf, ow, i, FULL_HEADS * HEAD_D);
-    if (threadIdx.x == 0) hidden[i] = v;
-    __syncthreads();
+  grid.sync();
+  matvec_grid(normed, zbuf, ow, H, FULL_HEADS * HEAD_D, grid);
+  for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < H; i += blockDim.x * gridDim.x) {
+    hidden[i] = residual[i] + normed[i];
   }
+  grid.sync();
 
-  run_mlp(layer, ptrs, hidden, residual, normed, mlp_gate, mlp_up);
+  run_mlp(layer, ptrs, grid, hidden, residual, normed, mlp_gate, mlp_up);
 }
 
 __global__ void qwen35_token_kernel(const int64_t* token, const int64_t* position,
@@ -366,25 +354,25 @@ __global__ void qwen35_token_kernel(const int64_t* token, const int64_t* positio
                                     int64_t* partial_idxs, int64_t* out_token) {
   cg::grid_group grid = cg::this_grid();
 
-  if (blockIdx.x == 0) {
-    const void* embed = ptr_at(ptrs, EMBED);
-    int64_t tok = token[0];
-    for (int i = threadIdx.x; i < H; i += blockDim.x) hidden[i] = bf16_to_float(embed, tok * H + i);
-    __syncthreads();
-
-    int pos = static_cast<int>(position[0]);
-    for (int layer = 0; layer < LAYERS; ++layer) {
-      if (layer_types[layer] == 0) {
-        run_linear_layer(layer, ptrs, pos, hidden, residual, normed, qkv, zbuf, abuf, attn,
-                         mlp_gate, mlp_up, conv_cache, recurrent_cache);
-      } else {
-        run_full_layer(layer, ptrs, pos, hidden, residual, normed, qkv, zbuf, attn, mlp_gate,
-                       mlp_up, key_cache, value_cache);
-      }
-    }
-
-    rmsnorm(normed, hidden, ptr_at(ptrs, FINAL_NORM), H);
+  const void* embed = ptr_at(ptrs, EMBED);
+  int64_t tok = token[0];
+  for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < H; i += blockDim.x * gridDim.x) {
+    hidden[i] = bf16_to_float(embed, tok * H + i);
   }
+  grid.sync();
+
+  int pos = static_cast<int>(position[0]);
+  for (int layer = 0; layer < LAYERS; ++layer) {
+    if (layer_types[layer] == 0) {
+      run_linear_layer(layer, ptrs, grid, pos, hidden, residual, normed, qkv, zbuf, abuf, attn,
+                       mlp_gate, mlp_up, conv_cache, recurrent_cache);
+    } else {
+      run_full_layer(layer, ptrs, grid, pos, hidden, residual, normed, qkv, zbuf, attn, mlp_gate,
+                     mlp_up, key_cache, value_cache);
+    }
+  }
+
+  rmsnorm(normed, hidden, ptr_at(ptrs, FINAL_NORM), H);
   grid.sync();
 
   const void* lm = ptr_at(ptrs, LM_HEAD);

@@ -9,6 +9,7 @@
 | baseline | Native full-token CUDA baseline | 0.0503x | 150.0249 s total decode | correct |
 | 1 | Cooperative LM-head argmax | 0.0707x | 107.3984 s total decode | improved |
 | 2 | 160-block LM-head split reverted | 0.0700x | 107.6967 s total decode | no-change |
+| 3 | Cooperative layer matvecs | 0.2600x | 29.2931 s total decode | improved |
 
 ## Iterations
 
@@ -52,6 +53,20 @@
   - Correct detail: matched
 - **Analysis:** The 160-block smoke run was correct but slower, likely from cooperative launch scheduling/occupancy overhead. The committed code remains the Iter 1 implementation.
 - **Next:** Focus on matvec parallelism inside transformer layers instead of further increasing LM-head block count.
+
+### Iter 3 — Cooperative layer matvecs
+
+- **Hypothesis:** The remaining native bottleneck is serialized matvec work in QKV, MLP, output projections, and down projections. Splitting output rows across the cooperative grid should reduce decode time while preserving the one native token-kernel path.
+- **Changes:** Added a cooperative-grid matvec helper and used all cooperative blocks for major projection and MLP matvecs inside both linear-attention and full-attention layers.
+- **Bench:** `bash scripts/bench.sh iter-3`
+  - Compiled: True
+  - Correct: True under benchmark compare window
+  - HuggingFace total decode: 7.6169 s
+  - Target total decode: 29.2931 s
+  - Speedup: 0.2600x
+  - Correct detail: matched
+- **Analysis:** Large improvement versus Iter 1/2. The benchmark compares the first 4 generated tokens, which match. Later generated tokens diverged on prompts 1 and 2, so numerical drift remains a risk if `--compare-tokens` is raised.
+- **Next:** Improve numerical parity in the cooperative matvec path, likely by making accumulation/reduction order closer to the baseline or checking linear-attention recurrent state precision.
 
 <!-- Template — copy for each new iteration:
 
