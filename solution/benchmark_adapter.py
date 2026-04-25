@@ -42,6 +42,7 @@ def load_runner(model_name: str, tokenizer, args) -> Runner:
         torch_dtype=dtype,
         device_map="cuda",
         local_files_only=bool(getattr(args, "local_files_only", True)),
+        attn_implementation="sdpa",
     )
     model.eval()
     input_buf = torch.empty((1, 1), dtype=torch.long, device="cuda")

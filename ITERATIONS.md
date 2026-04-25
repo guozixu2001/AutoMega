@@ -8,6 +8,7 @@
 |------|-------|---------|--------------|--------|
 | baseline | Adapter cache baseline | 1.2755x | 5.9340 s total decode | correct |
 | 1 | CUDA final-token argmax | 1.3483x | 5.6021 s total decode | improved |
+| 2 | SDPA full-attention request | 1.3567x | 5.5572 s total decode | improved |
 
 ## Iterations
 
@@ -36,6 +37,20 @@
   - Correct detail: matched
 - **Analysis:** The change improved measured decode throughput. This is a real CUDA kernel, but it is only the final-token argmax, not the required fused Qwen3.5 transformer-block megakernel.
 - **Next:** Remove extension build overhead/warnings and investigate whether a larger decode segment can be moved into CUDA without breaking correctness.
+
+### Iter 2 — SDPA full-attention request
+
+- **Hypothesis:** Requesting PyTorch SDPA for the solution model may speed the six full-attention layers while preserving token outputs.
+- **Changes:** Passed `attn_implementation="sdpa"` when loading the solution model.
+- **Bench:** `bash scripts/bench.sh iter-2`
+  - Compiled: True
+  - Correct: True
+  - HuggingFace total decode: 7.5391 s
+  - Target total decode: 5.5572 s
+  - Speedup: 1.3567x
+  - Correct detail: matched
+- **Analysis:** Small improvement. Most runtime remains in the unfused HuggingFace model path, especially Qwen3.5 linear-attention fallback code.
+- **Next:** Try eliminating Python overhead around repeated decode calls where possible without changing benchmark APIs.
 
 <!-- Template — copy for each new iteration:
 
