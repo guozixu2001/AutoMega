@@ -1,0 +1,13 @@
+.gitattributes
+LICENSE
+README.md
+chat_template.jinja
+config.json
+merges.txt
+model.safetensors-00001-of-00001.safetensors
+model.safetensors.index.json
+preprocessor_config.json
+tokenizer.json
+tokenizer_config.json
+video_preprocessor_config.json
+vocab.json
