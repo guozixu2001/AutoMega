@@ -15,6 +15,7 @@
 | 6 | Restore reliable 80-block grid | 0.2594x | 29.2696 s total decode | no-change |
 | 7 | Warp-per-row matvec scheduler | 0.2589x | 28.5880 s total decode | improved |
 | 8 | Warp-per-row LM head | 0.2824x | 28.0632 s total decode | improved |
+| 9 | Parallel linear-attention recurrence | 1.7115x | 5.1341 s total decode | improved |
 
 ## Iterations
 
@@ -140,6 +141,20 @@
   - Correct detail: matched
 - **Analysis:** Improved target total decode versus Iter 7 from 28.5880 s to 28.0632 s. Later-token divergence remains outside the benchmark compare window.
 - **Next:** Optimize serialized per-token linear-attention recurrence and full-attention softmax sections, which still run mostly on one CTA/thread.
+
+### Iter 9 — Parallel linear-attention recurrence
+
+- **Hypothesis:** The GatedDeltaNet recurrent update in every linear-attention layer was serialized on one thread, even though each `(head, value_dim)` column update is independent after projections and convolution. Distributing those columns across the cooperative grid should remove the biggest remaining serial section.
+- **Changes:** Replaced the single-thread loop over linear-attention recurrent state with a grid-parallel loop over `linear_num_value_heads * linear_value_head_dim` columns. Each thread updates one `(head, v)` recurrent-state column, computes the output element, and writes `attn[h, v]`.
+- **Bench:** `bash scripts/bench.sh iter-9`
+  - Compiled: True
+  - Correct: True under benchmark compare window
+  - HuggingFace total decode: 8.7870 s
+  - Target total decode: 5.1341 s
+  - Speedup: 1.7115x
+  - Correct detail: matched
+- **Analysis:** Major improvement and first official run faster than HuggingFace. The benchmark compare window still passes exactly; later tokens continue to diverge because the native path has different floating-point reduction order.
+- **Next:** Profile or target the remaining single-thread pieces: depthwise conv update, gated RMSNorm over linear-attention outputs, and full-attention softmax.
 
 <!-- Template — copy for each new iteration:
 

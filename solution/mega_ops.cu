@@ -235,11 +235,15 @@ __device__ void run_linear_layer(int layer, const int64_t* ptrs, cg::grid_group 
   grid.sync();
 
   float* state = recurrent_cache + static_cast<int64_t>(layer) * LIN_HEADS * LIN_D * LIN_D;
-  if (blockIdx.x == 0 && threadIdx.x == 0) for (int h = 0; h < LIN_HEADS; ++h) {
-    float qn = 0.0f, kn = 0.0f;
+  for (int idx = blockIdx.x * blockDim.x + threadIdx.x; idx < LIN_HEADS * LIN_D;
+       idx += blockDim.x * gridDim.x) {
+    int h = idx / LIN_D;
+    int v = idx - h * LIN_D;
     int qb = h * LIN_D;
     int kb = LIN_V + h * LIN_D;
     int vb = 2 * LIN_V + h * LIN_D;
+    float qn = 0.0f;
+    float kn = 0.0f;
     for (int d = 0; d < LIN_D; ++d) {
       qn = fmaf(qkv[qb + d], qkv[qb + d], qn);
       kn = fmaf(qkv[kb + d], qkv[kb + d], kn);
@@ -250,18 +254,17 @@ __device__ void run_linear_layer(int layer, const int64_t* ptrs, cg::grid_group 
     float g = -__expf(bf16_to_float(alog_w, h)) * softplus(abuf[LIN_HEADS + h] + bf16_to_float(dt_w, h));
     float decay = __expf(g);
     float* s = state + h * LIN_D * LIN_D;
-    for (int v = 0; v < LIN_D; ++v) {
-      float kv_mem = 0.0f;
-      for (int d = 0; d < LIN_D; ++d) {
-        s[d * LIN_D + v] *= decay;
-        kv_mem = fmaf(s[d * LIN_D + v], qkv[kb + d] * kn, kv_mem);
-      }
-      float delta = (qkv[vb + v] - kv_mem) * beta;
-      for (int d = 0; d < LIN_D; ++d) s[d * LIN_D + v] += qkv[kb + d] * kn * delta;
-      float o = 0.0f;
-      for (int d = 0; d < LIN_D; ++d) o = fmaf(s[d * LIN_D + v], qkv[qb + d] * qn, o);
-      attn[h * LIN_D + v] = o;
+    float kv_mem = 0.0f;
+    for (int d = 0; d < LIN_D; ++d) {
+      float sv = s[d * LIN_D + v] * decay;
+      s[d * LIN_D + v] = sv;
+      kv_mem = fmaf(sv, qkv[kb + d] * kn, kv_mem);
     }
+    float delta = (qkv[vb + v] - kv_mem) * beta;
+    for (int d = 0; d < LIN_D; ++d) s[d * LIN_D + v] += qkv[kb + d] * kn * delta;
+    float o = 0.0f;
+    for (int d = 0; d < LIN_D; ++d) o = fmaf(s[d * LIN_D + v], qkv[qb + d] * qn, o);
+    attn[h * LIN_D + v] = o;
   }
   grid.sync();
 
