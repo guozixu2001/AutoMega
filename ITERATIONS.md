@@ -11,6 +11,7 @@
 | 2 | 160-block LM-head split reverted | 0.0700x | 107.6967 s total decode | no-change |
 | 3 | Cooperative layer matvecs | 0.2600x | 29.2931 s total decode | improved |
 | 4 | 82-block cooperative grid | 0.2611x | 29.2584 s total decode | improved |
+| 5 | 128-thread block size reverted | n/a | n/a | failed |
 
 ## Iterations
 
@@ -83,6 +84,17 @@
   - Correct detail: matched
 - **Analysis:** Small official improvement versus Iter 3. Later tokens still diverge beyond the benchmark's first-4-token correctness window, so numerical parity remains the main correctness risk.
 - **Next:** Reduce barrier stalls and numerical drift in cooperative matvecs; likely target the `dot_bf16` reduction/barrier pattern.
+
+### Iter 5 — 128-thread block size reverted
+
+- **Hypothesis:** Reducing block size from 256 to 128 threads might reduce barrier cost and improve occupancy after `ncu` showed heavy CTA barrier stalls and register-limited occupancy.
+- **Changes:** Temporarily changed the cooperative launch block size to 128 threads.
+- **Bench:** Short correctness check with `DECODE_TOKENS=4`
+  - Compiled: True
+  - Correct: False
+  - Detail: prompt 0 token 0 changed from HF `11751` to megakernel `279`
+- **Analysis:** The lower block size changed reduction behavior enough to break the first generated token. The change was reverted to the Iter 4 256-thread launch. Restored short check passed with `CORRECT=True`.
+- **Next:** Keep block size fixed and target redundant synchronization or arithmetic inside the existing 256-thread reduction path.
 
 <!-- Template — copy for each new iteration:
 
