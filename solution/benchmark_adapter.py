@@ -45,6 +45,8 @@ class Runner:
     recurrent_cache: torch.Tensor
     key_cache: torch.Tensor
     value_cache: torch.Tensor
+    partial_vals: torch.Tensor
+    partial_idxs: torch.Tensor
     past_key_values: Optional[Any] = None
     peak_memory: Optional[int] = None
 
@@ -87,6 +89,8 @@ def load_runner(model_name: str, tokenizer, args) -> Runner:
         recurrent_cache=torch.zeros((24, 16, 128, 128), dtype=torch.float32, device="cuda"),
         key_cache=torch.zeros((24, 128, 2, 256), dtype=torch.float32, device="cuda"),
         value_cache=torch.zeros((24, 128, 2, 256), dtype=torch.float32, device="cuda"),
+        partial_vals=torch.empty((80,), dtype=torch.float32, device="cuda"),
+        partial_idxs=torch.empty((80,), dtype=torch.long, device="cuda"),
     )
 
 
@@ -193,6 +197,8 @@ def prefill(runner: Runner, input_ids: List[int], args) -> None:
             runner.recurrent_cache,
             runner.key_cache,
             runner.value_cache,
+            runner.partial_vals,
+            runner.partial_idxs,
             runner.out_buf,
         )
     if torch.cuda.is_available():
@@ -221,6 +227,8 @@ def decode(runner: Runner, token_id: int, position: int, args) -> int:
         runner.recurrent_cache,
         runner.key_cache,
         runner.value_cache,
+        runner.partial_vals,
+        runner.partial_idxs,
         runner.out_buf,
     )
     next_token = int(runner.out_buf.item())

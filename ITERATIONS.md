@@ -7,6 +7,7 @@
 | Iter | Title | Speedup(mean) | Runtime(mean) | Status |
 |------|-------|---------|--------------|--------|
 | baseline | Native full-token CUDA baseline | 0.0503x | 150.0249 s total decode | correct |
+| 1 | Cooperative LM-head argmax | 0.0707x | 107.3984 s total decode | improved |
 
 ## Iterations
 
@@ -21,7 +22,21 @@
   - Decode tok/s speedup: 0.0503x
   - Correct detail: matched
 - **Analysis:** This replaces the earlier HF-backed adapter baseline with a real full-model CUDA implementation. It is intentionally naive: one CUDA block cooperates on matvecs, and the layer/control flow is serialized inside one token kernel. It is correct but far slower than HuggingFace.
-- **Profiling note:** `ncu` still needs to be run before Iter 1 per `HINTS.md`.
+- **Profiling note:** Attempted `ncu` before Iter 1 with a shortened run, but profiling failed before the solution kernel loaded because all GPUs had stale high-memory CUDA contexts and Nsight overhead triggered OOM. No kernels were profiled.
+
+### Iter 1 — Cooperative LM-head argmax
+
+- **Hypothesis:** The native baseline serializes the 248,320-row LM-head search through one block after the layer stack. A cooperative launch can keep the single token-kernel structure while splitting the LM-head dot/argmax across many blocks.
+- **Changes:** Converted `qwen35_token_kernel` to a cooperative-grid launch, added preallocated partial argmax buffers, and split final LM-head rows across 80 blocks after a grid synchronization.
+- **Bench:** `bash scripts/bench.sh iter-1`
+  - Compiled: True
+  - Correct: True
+  - HuggingFace total decode: 7.5918 s
+  - Target total decode: 107.3984 s
+  - Speedup: 0.0707x
+  - Correct detail: matched
+- **Analysis:** The change reduced total native decode time by about 28.4% versus the native baseline while preserving exact compared token IDs. The remaining bottleneck is the serialized per-layer matvec stack and linear-attention recurrence.
+- **Next:** Parallelize the per-layer projection/output matvecs across more blocks or split the largest MLP/projection stages into cooperative phases.
 
 <!-- Template — copy for each new iteration:
 

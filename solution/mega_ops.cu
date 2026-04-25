@@ -4,9 +4,11 @@
 #include <cuda_runtime.h>
 #include <torch/extension.h>
 
+#include <cooperative_groups.h>
 #include <stdint.h>
 
 namespace {
+namespace cg = cooperative_groups;
 
 constexpr int H = 1024;
 constexpr int LAYERS = 24;
@@ -21,6 +23,7 @@ constexpr int KV_HEADS = 2;
 constexpr int HEAD_D = 256;
 constexpr int ROT_D = 64;
 constexpr int MAX_SEQ = 128;
+constexpr int GRID_BLOCKS = 80;
 constexpr float EPS = 1.0e-6f;
 constexpr float ROPE_THETA = 10000000.0f;
 
@@ -359,30 +362,35 @@ __global__ void qwen35_token_kernel(const int64_t* token, const int64_t* positio
                                     float* hidden, float* residual, float* normed, float* qkv,
                                     float* zbuf, float* abuf, float* attn, float* mlp_gate,
                                     float* mlp_up, float* conv_cache, float* recurrent_cache,
-                                    float* key_cache, float* value_cache, int64_t* out_token) {
-  if (blockIdx.x != 0) return;
+                                    float* key_cache, float* value_cache, float* partial_vals,
+                                    int64_t* partial_idxs, int64_t* out_token) {
+  cg::grid_group grid = cg::this_grid();
 
-  const void* embed = ptr_at(ptrs, EMBED);
-  int64_t tok = token[0];
-  for (int i = threadIdx.x; i < H; i += blockDim.x) hidden[i] = bf16_to_float(embed, tok * H + i);
-  __syncthreads();
+  if (blockIdx.x == 0) {
+    const void* embed = ptr_at(ptrs, EMBED);
+    int64_t tok = token[0];
+    for (int i = threadIdx.x; i < H; i += blockDim.x) hidden[i] = bf16_to_float(embed, tok * H + i);
+    __syncthreads();
 
-  int pos = static_cast<int>(position[0]);
-  for (int layer = 0; layer < LAYERS; ++layer) {
-    if (layer_types[layer] == 0) {
-      run_linear_layer(layer, ptrs, pos, hidden, residual, normed, qkv, zbuf, abuf, attn,
-                       mlp_gate, mlp_up, conv_cache, recurrent_cache);
-    } else {
-      run_full_layer(layer, ptrs, pos, hidden, residual, normed, qkv, zbuf, attn, mlp_gate,
-                     mlp_up, key_cache, value_cache);
+    int pos = static_cast<int>(position[0]);
+    for (int layer = 0; layer < LAYERS; ++layer) {
+      if (layer_types[layer] == 0) {
+        run_linear_layer(layer, ptrs, pos, hidden, residual, normed, qkv, zbuf, abuf, attn,
+                         mlp_gate, mlp_up, conv_cache, recurrent_cache);
+      } else {
+        run_full_layer(layer, ptrs, pos, hidden, residual, normed, qkv, zbuf, attn, mlp_gate,
+                       mlp_up, key_cache, value_cache);
+      }
     }
-  }
 
-  rmsnorm(normed, hidden, ptr_at(ptrs, FINAL_NORM), H);
+    rmsnorm(normed, hidden, ptr_at(ptrs, FINAL_NORM), H);
+  }
+  grid.sync();
+
   const void* lm = ptr_at(ptrs, LM_HEAD);
   float best = -INFINITY;
   int64_t best_idx = 0;
-  for (int v = 0; v < VOCAB; ++v) {
+  for (int v = blockIdx.x; v < VOCAB; v += gridDim.x) {
     float score = dot_bf16(normed, lm, v, H);
     if (threadIdx.x == 0 && score > best) {
       best = score;
@@ -390,7 +398,22 @@ __global__ void qwen35_token_kernel(const int64_t* token, const int64_t* positio
     }
     __syncthreads();
   }
-  if (threadIdx.x == 0) out_token[0] = best_idx;
+  if (threadIdx.x == 0) {
+    partial_vals[blockIdx.x] = best;
+    partial_idxs[blockIdx.x] = best_idx;
+  }
+  grid.sync();
+  if (blockIdx.x == 0 && threadIdx.x == 0) {
+    float global_best = partial_vals[0];
+    int64_t global_idx = partial_idxs[0];
+    for (int b = 1; b < gridDim.x; ++b) {
+      if (partial_vals[b] > global_best) {
+        global_best = partial_vals[b];
+        global_idx = partial_idxs[b];
+      }
+    }
+    out_token[0] = global_idx;
+  }
 }
 
 }  // namespace
@@ -412,17 +435,39 @@ void qwen35_token(torch::Tensor token,
                   torch::Tensor recurrent_cache,
                   torch::Tensor key_cache,
                   torch::Tensor value_cache,
+                  torch::Tensor partial_vals,
+                  torch::Tensor partial_idxs,
                   torch::Tensor out_token) {
   TORCH_CHECK(token.is_cuda() && position.is_cuda() && ptrs.is_cuda(), "metadata tensors must be CUDA");
   TORCH_CHECK(out_token.is_cuda() && out_token.scalar_type() == torch::kInt64, "out_token must be CUDA int64");
   const c10::cuda::CUDAGuard guard(token.device());
   cudaStream_t stream = at::cuda::getCurrentCUDAStream();
-  qwen35_token_kernel<<<1, 256, 0, stream>>>(
-      token.data_ptr<int64_t>(), position.data_ptr<int64_t>(), ptrs.data_ptr<int64_t>(),
-      layer_types.data_ptr<int32_t>(), hidden.data_ptr<float>(), residual.data_ptr<float>(),
-      normed.data_ptr<float>(), qkv.data_ptr<float>(), zbuf.data_ptr<float>(), abuf.data_ptr<float>(),
-      attn.data_ptr<float>(), mlp_gate.data_ptr<float>(), mlp_up.data_ptr<float>(),
-      conv_cache.data_ptr<float>(), recurrent_cache.data_ptr<float>(), key_cache.data_ptr<float>(),
-      value_cache.data_ptr<float>(), out_token.data_ptr<int64_t>());
+  auto token_p = token.data_ptr<int64_t>();
+  auto position_p = position.data_ptr<int64_t>();
+  auto ptrs_p = ptrs.data_ptr<int64_t>();
+  auto layer_types_p = layer_types.data_ptr<int32_t>();
+  auto hidden_p = hidden.data_ptr<float>();
+  auto residual_p = residual.data_ptr<float>();
+  auto normed_p = normed.data_ptr<float>();
+  auto qkv_p = qkv.data_ptr<float>();
+  auto zbuf_p = zbuf.data_ptr<float>();
+  auto abuf_p = abuf.data_ptr<float>();
+  auto attn_p = attn.data_ptr<float>();
+  auto mlp_gate_p = mlp_gate.data_ptr<float>();
+  auto mlp_up_p = mlp_up.data_ptr<float>();
+  auto conv_cache_p = conv_cache.data_ptr<float>();
+  auto recurrent_cache_p = recurrent_cache.data_ptr<float>();
+  auto key_cache_p = key_cache.data_ptr<float>();
+  auto value_cache_p = value_cache.data_ptr<float>();
+  auto partial_vals_p = partial_vals.data_ptr<float>();
+  auto partial_idxs_p = partial_idxs.data_ptr<int64_t>();
+  auto out_token_p = out_token.data_ptr<int64_t>();
+  void* kernel_args[] = {
+      &token_p, &position_p, &ptrs_p, &layer_types_p, &hidden_p, &residual_p,
+      &normed_p, &qkv_p, &zbuf_p, &abuf_p, &attn_p, &mlp_gate_p, &mlp_up_p,
+      &conv_cache_p, &recurrent_cache_p, &key_cache_p, &value_cache_p,
+      &partial_vals_p, &partial_idxs_p, &out_token_p};
+  cudaLaunchCooperativeKernel(reinterpret_cast<void*>(qwen35_token_kernel),
+                              dim3(GRID_BLOCKS), dim3(256), kernel_args, 0, stream);
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }

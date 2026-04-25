@@ -17,6 +17,8 @@ void qwen35_token(torch::Tensor token,
                   torch::Tensor recurrent_cache,
                   torch::Tensor key_cache,
                   torch::Tensor value_cache,
+                  torch::Tensor partial_vals,
+                  torch::Tensor partial_idxs,
                   torch::Tensor out_token);
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
