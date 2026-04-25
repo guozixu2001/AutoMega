@@ -16,6 +16,7 @@
 | 7 | Warp-per-row matvec scheduler | 0.2589x | 28.5880 s total decode | improved |
 | 8 | Warp-per-row LM head | 0.2824x | 28.0632 s total decode | improved |
 | 9 | Parallel linear-attention recurrence | 1.7115x | 5.1341 s total decode | improved |
+| 10 | Parallel linear gated RMSNorm | 1.5832x | 4.8309 s total decode | improved |
 
 ## Iterations
 
@@ -155,6 +156,20 @@
   - Correct detail: matched
 - **Analysis:** Major improvement and first official run faster than HuggingFace. The benchmark compare window still passes exactly; later tokens continue to diverge because the native path has different floating-point reduction order.
 - **Next:** Profile or target the remaining single-thread pieces: depthwise conv update, gated RMSNorm over linear-attention outputs, and full-attention softmax.
+
+### Iter 10 — Parallel linear gated RMSNorm
+
+- **Hypothesis:** After the recurrent update, the per-head RMSNorm and gated activation over the 2048-dimensional linear-attention output was still serialized. Computing one head norm per block and applying the gate across the grid should reduce another serial section.
+- **Changes:** Parallelized the linear-attention gated RMSNorm: first 16 blocks reduce one head each, store scale factors in scratch space, then all grid threads apply norm weight and SiLU gate over the 2048-vector.
+- **Bench:** `bash scripts/bench.sh iter-10`
+  - Compiled: True
+  - Correct: True under benchmark compare window
+  - HuggingFace total decode: 7.6485 s
+  - Target total decode: 4.8309 s
+  - Speedup: 1.5832x
+  - Correct detail: matched
+- **Analysis:** Improved target total decode versus Iter 9 from 5.1341 s to 4.8309 s. The speedup ratio is lower than Iter 9 because HF was faster in this run, but target latency improved.
+- **Next:** Remaining viable serial sections are full-attention softmax/output and depthwise convolution update.
 
 <!-- Template — copy for each new iteration:
 
