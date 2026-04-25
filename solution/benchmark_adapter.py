@@ -5,11 +5,6 @@ from typing import Any, List, Optional
 
 import torch
 
-try:
-    from . import fast_ops
-except ImportError:
-    import fast_ops
-
 
 def _parse_dtype(name: str) -> torch.dtype:
     table = {
@@ -28,7 +23,6 @@ class Runner:
     model: Any
     device: torch.device
     input_buf: torch.Tensor
-    next_token_buf: torch.Tensor
     past_key_values: Optional[Any] = None
     peak_memory: Optional[int] = None
 
@@ -45,9 +39,7 @@ def load_runner(model_name: str, tokenizer, args) -> Runner:
     )
     model.eval()
     input_buf = torch.empty((1, 1), dtype=torch.long, device="cuda")
-    next_token_buf = torch.empty((1,), dtype=torch.long, device="cuda")
-    fast_ops.extension()
-    return Runner(model=model, device=torch.device("cuda"), input_buf=input_buf, next_token_buf=next_token_buf)
+    return Runner(model=model, device=torch.device("cuda"), input_buf=input_buf)
 
 
 def reset(runner: Runner, args) -> None:
@@ -73,8 +65,7 @@ def decode(runner: Runner, token_id: int, position: int, args) -> int:
     runner.input_buf[0, 0] = int(token_id)
     out = runner.model(runner.input_buf, use_cache=True, past_key_values=runner.past_key_values)
     runner.past_key_values = out.past_key_values
-    fast_ops.argmax_last_token_out(out.logits, runner.next_token_buf)
-    next_token = int(runner.next_token_buf.item())
+    next_token = int(torch.argmax(out.logits[:, -1, :], dim=-1).item())
     if torch.cuda.is_available():
         runner.peak_memory = max(runner.peak_memory or 0, int(torch.cuda.max_memory_allocated()))
     return next_token
