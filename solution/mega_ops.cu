@@ -1,0 +1,428 @@
+#include <ATen/cuda/CUDAContext.h>
+#include <c10/cuda/CUDAGuard.h>
+#include <cuda_bf16.h>
+#include <cuda_runtime.h>
+#include <torch/extension.h>
+
+#include <stdint.h>
+
+namespace {
+
+constexpr int H = 1024;
+constexpr int LAYERS = 24;
+constexpr int INTER = 3584;
+constexpr int VOCAB = 248320;
+constexpr int LIN_QKV = 6144;
+constexpr int LIN_V = 2048;
+constexpr int LIN_HEADS = 16;
+constexpr int LIN_D = 128;
+constexpr int FULL_HEADS = 8;
+constexpr int KV_HEADS = 2;
+constexpr int HEAD_D = 256;
+constexpr int ROT_D = 64;
+constexpr int MAX_SEQ = 128;
+constexpr float EPS = 1.0e-6f;
+constexpr float ROPE_THETA = 10000000.0f;
+
+enum PtrSlot {
+  EMBED = 0,
+  FINAL_NORM = 1,
+  LM_HEAD = 2,
+  INPUT_LN = 3,
+  POST_LN = INPUT_LN + LAYERS,
+  MLP_GATE = POST_LN + LAYERS,
+  MLP_UP = MLP_GATE + LAYERS,
+  MLP_DOWN = MLP_UP + LAYERS,
+  LIN_DT = MLP_DOWN + LAYERS,
+  LIN_A_LOG = LIN_DT + LAYERS,
+  LIN_CONV = LIN_A_LOG + LAYERS,
+  LIN_NORM = LIN_CONV + LAYERS,
+  LIN_OUT = LIN_NORM + LAYERS,
+  LIN_QKV_W = LIN_OUT + LAYERS,
+  LIN_Z = LIN_QKV_W + LAYERS,
+  LIN_B = LIN_Z + LAYERS,
+  LIN_A = LIN_B + LAYERS,
+  FULL_Q = LIN_A + LAYERS,
+  FULL_K = FULL_Q + LAYERS,
+  FULL_V = FULL_K + LAYERS,
+  FULL_O = FULL_V + LAYERS,
+  FULL_QN = FULL_O + LAYERS,
+  FULL_KN = FULL_QN + LAYERS,
+  PTR_COUNT = FULL_KN + LAYERS
+};
+
+__device__ __forceinline__ float bf16_to_float(const void* base, int64_t idx) {
+  const __nv_bfloat16* p = reinterpret_cast<const __nv_bfloat16*>(base);
+  return __bfloat162float(p[idx]);
+}
+
+__device__ __forceinline__ const void* ptr_at(const int64_t* ptrs, int slot) {
+  return reinterpret_cast<const void*>(static_cast<uintptr_t>(ptrs[slot]));
+}
+
+__device__ __forceinline__ float silu(float x) {
+  return x / (1.0f + __expf(-x));
+}
+
+__device__ __forceinline__ float softplus(float x) {
+  return x > 20.0f ? x : log1pf(__expf(x));
+}
+
+__device__ float dot_bf16(const float* x, const void* w, int row, int n) {
+  __shared__ float red[256];
+  float sum = 0.0f;
+  int64_t off = static_cast<int64_t>(row) * n;
+  for (int i = threadIdx.x; i < n; i += blockDim.x) {
+    sum = fmaf(x[i], bf16_to_float(w, off + i), sum);
+  }
+  red[threadIdx.x] = sum;
+  __syncthreads();
+  for (int stride = blockDim.x / 2; stride > 0; stride >>= 1) {
+    if (threadIdx.x < stride) red[threadIdx.x] += red[threadIdx.x + stride];
+    __syncthreads();
+  }
+  return red[0];
+}
+
+__device__ void rmsnorm(float* out, const float* x, const void* w, int n) {
+  __shared__ float red[256];
+  float ss = 0.0f;
+  for (int i = threadIdx.x; i < n; i += blockDim.x) ss = fmaf(x[i], x[i], ss);
+  red[threadIdx.x] = ss;
+  __syncthreads();
+  for (int stride = blockDim.x / 2; stride > 0; stride >>= 1) {
+    if (threadIdx.x < stride) red[threadIdx.x] += red[threadIdx.x + stride];
+    __syncthreads();
+  }
+  float scale = rsqrtf(red[0] / static_cast<float>(n) + EPS);
+  for (int i = threadIdx.x; i < n; i += blockDim.x) out[i] = x[i] * scale * (1.0f + bf16_to_float(w, i));
+  __syncthreads();
+}
+
+__device__ void rmsnorm_head(float* out, const float* x, const void* w, int base) {
+  __shared__ float red[256];
+  float ss = 0.0f;
+  for (int i = threadIdx.x; i < HEAD_D; i += blockDim.x) ss = fmaf(x[base + i], x[base + i], ss);
+  red[threadIdx.x] = ss;
+  __syncthreads();
+  for (int stride = blockDim.x / 2; stride > 0; stride >>= 1) {
+    if (threadIdx.x < stride) red[threadIdx.x] += red[threadIdx.x + stride];
+    __syncthreads();
+  }
+  float scale = rsqrtf(red[0] / static_cast<float>(HEAD_D) + EPS);
+  for (int i = threadIdx.x; i < HEAD_D; i += blockDim.x) out[base + i] = x[base + i] * scale * (1.0f + bf16_to_float(w, i));
+  __syncthreads();
+}
+
+__device__ void apply_rope(float* q, float* k, int position) {
+  for (int h = 0; h < FULL_HEADS; ++h) {
+    int base = h * HEAD_D;
+    for (int i = 0; i < ROT_D / 2; ++i) {
+      float inv = powf(ROPE_THETA, -static_cast<float>(2 * i) / static_cast<float>(ROT_D));
+      float ang = static_cast<float>(position) * inv;
+      float c = cosf(ang);
+      float s = sinf(ang);
+      int i0 = base + i;
+      int i1 = base + i + ROT_D / 2;
+      float q0 = q[i0], q1 = q[i1];
+      q[i0] = q0 * c - q1 * s;
+      q[i1] = q1 * c + q0 * s;
+    }
+  }
+  for (int h = 0; h < KV_HEADS; ++h) {
+    int base = h * HEAD_D;
+    for (int i = 0; i < ROT_D / 2; ++i) {
+      float inv = powf(ROPE_THETA, -static_cast<float>(2 * i) / static_cast<float>(ROT_D));
+      float ang = static_cast<float>(position) * inv;
+      float c = cosf(ang);
+      float s = sinf(ang);
+      int i0 = base + i;
+      int i1 = base + i + ROT_D / 2;
+      float k0 = k[i0], k1 = k[i1];
+      k[i0] = k0 * c - k1 * s;
+      k[i1] = k1 * c + k0 * s;
+    }
+  }
+}
+
+__device__ void run_mlp(int layer, const int64_t* ptrs, float* hidden, float* residual,
+                        float* normed, float* gate, float* up) {
+  for (int i = threadIdx.x; i < H; i += blockDim.x) residual[i] = hidden[i];
+  __syncthreads();
+  rmsnorm(normed, hidden, ptr_at(ptrs, POST_LN + layer), H);
+
+  const void* gate_w = ptr_at(ptrs, MLP_GATE + layer);
+  const void* up_w = ptr_at(ptrs, MLP_UP + layer);
+  const void* down_w = ptr_at(ptrs, MLP_DOWN + layer);
+  for (int j = 0; j < INTER; ++j) {
+    float gv = silu(dot_bf16(normed, gate_w, j, H));
+    float uv = dot_bf16(normed, up_w, j, H);
+    if (threadIdx.x == 0) gate[j] = gv * uv;
+    __syncthreads();
+  }
+  for (int i = 0; i < H; ++i) {
+    float v = residual[i] + dot_bf16(gate, down_w, i, INTER);
+    if (threadIdx.x == 0) hidden[i] = v;
+    __syncthreads();
+  }
+}
+
+__device__ void run_linear_layer(int layer, const int64_t* ptrs, int position, float* hidden,
+                                 float* residual, float* normed, float* qkv, float* zbuf,
+                                 float* abuf, float* attn, float* mlp_gate, float* mlp_up,
+                                 float* conv_cache, float* recurrent_cache) {
+  for (int i = threadIdx.x; i < H; i += blockDim.x) residual[i] = hidden[i];
+  __syncthreads();
+  rmsnorm(normed, hidden, ptr_at(ptrs, INPUT_LN + layer), H);
+
+  const void* qkv_w = ptr_at(ptrs, LIN_QKV_W + layer);
+  const void* z_w = ptr_at(ptrs, LIN_Z + layer);
+  const void* b_w = ptr_at(ptrs, LIN_B + layer);
+  const void* a_w = ptr_at(ptrs, LIN_A + layer);
+  const void* conv_w = ptr_at(ptrs, LIN_CONV + layer);
+  const void* norm_w = ptr_at(ptrs, LIN_NORM + layer);
+  const void* out_w = ptr_at(ptrs, LIN_OUT + layer);
+  const void* dt_w = ptr_at(ptrs, LIN_DT + layer);
+  const void* alog_w = ptr_at(ptrs, LIN_A_LOG + layer);
+
+  for (int j = 0; j < LIN_QKV; ++j) {
+    float v = dot_bf16(normed, qkv_w, j, H);
+    if (threadIdx.x == 0) qkv[j] = v;
+    __syncthreads();
+  }
+  for (int j = 0; j < LIN_V; ++j) {
+    float v = dot_bf16(normed, z_w, j, H);
+    if (threadIdx.x == 0) zbuf[j] = v;
+    __syncthreads();
+  }
+  for (int j = 0; j < LIN_HEADS; ++j) {
+    float bv = dot_bf16(normed, b_w, j, H);
+    float av = dot_bf16(normed, a_w, j, H);
+    if (threadIdx.x == 0) {
+      abuf[j] = bv;
+      abuf[LIN_HEADS + j] = av;
+    }
+    __syncthreads();
+  }
+
+  if (threadIdx.x == 0) {
+    float* conv = conv_cache + static_cast<int64_t>(layer) * LIN_QKV * 4;
+    for (int c = 0; c < LIN_QKV; ++c) {
+    conv[c * 4 + 0] = conv[c * 4 + 1];
+    conv[c * 4 + 1] = conv[c * 4 + 2];
+    conv[c * 4 + 2] = conv[c * 4 + 3];
+    conv[c * 4 + 3] = qkv[c];
+    float v = 0.0f;
+    for (int k = 0; k < 4; ++k) v = fmaf(conv[c * 4 + k], bf16_to_float(conv_w, c * 4 + k), v);
+    qkv[c] = silu(v);
+    }
+  }
+  __syncthreads();
+
+  float* state = recurrent_cache + static_cast<int64_t>(layer) * LIN_HEADS * LIN_D * LIN_D;
+  if (threadIdx.x == 0) for (int h = 0; h < LIN_HEADS; ++h) {
+    float qn = 0.0f, kn = 0.0f;
+    int qb = h * LIN_D;
+    int kb = LIN_V + h * LIN_D;
+    int vb = 2 * LIN_V + h * LIN_D;
+    for (int d = 0; d < LIN_D; ++d) {
+      qn = fmaf(qkv[qb + d], qkv[qb + d], qn);
+      kn = fmaf(qkv[kb + d], qkv[kb + d], kn);
+    }
+    qn = rsqrtf(qn + EPS) * rsqrtf(static_cast<float>(LIN_D));
+    kn = rsqrtf(kn + EPS);
+    float beta = 1.0f / (1.0f + __expf(-abuf[h]));
+    float g = -__expf(bf16_to_float(alog_w, h)) * softplus(abuf[LIN_HEADS + h] + bf16_to_float(dt_w, h));
+    float decay = __expf(g);
+    float* s = state + h * LIN_D * LIN_D;
+    for (int v = 0; v < LIN_D; ++v) {
+      float kv_mem = 0.0f;
+      for (int d = 0; d < LIN_D; ++d) {
+        s[d * LIN_D + v] *= decay;
+        kv_mem = fmaf(s[d * LIN_D + v], qkv[kb + d] * kn, kv_mem);
+      }
+      float delta = (qkv[vb + v] - kv_mem) * beta;
+      for (int d = 0; d < LIN_D; ++d) s[d * LIN_D + v] += qkv[kb + d] * kn * delta;
+      float o = 0.0f;
+      for (int d = 0; d < LIN_D; ++d) o = fmaf(s[d * LIN_D + v], qkv[qb + d] * qn, o);
+      attn[h * LIN_D + v] = o;
+    }
+  }
+  __syncthreads();
+
+  if (threadIdx.x == 0) for (int h = 0; h < LIN_HEADS; ++h) {
+    int base = h * LIN_D;
+    float ss = 0.0f;
+    for (int d = 0; d < LIN_D; ++d) ss = fmaf(attn[base + d], attn[base + d], ss);
+    float scale = rsqrtf(ss / static_cast<float>(LIN_D) + EPS);
+    for (int d = 0; d < LIN_D; ++d) {
+      attn[base + d] = attn[base + d] * scale * bf16_to_float(norm_w, d) * silu(zbuf[base + d]);
+    }
+  }
+  __syncthreads();
+  for (int i = 0; i < H; ++i) {
+    float v = residual[i] + dot_bf16(attn, out_w, i, LIN_V);
+    if (threadIdx.x == 0) hidden[i] = v;
+    __syncthreads();
+  }
+
+  run_mlp(layer, ptrs, hidden, residual, normed, mlp_gate, mlp_up);
+}
+
+__device__ void run_full_layer(int layer, const int64_t* ptrs, int position, float* hidden,
+                               float* residual, float* normed, float* qkv, float* zbuf,
+                               float* attn, float* mlp_gate, float* mlp_up,
+                               float* key_cache, float* value_cache) {
+  for (int i = threadIdx.x; i < H; i += blockDim.x) residual[i] = hidden[i];
+  __syncthreads();
+  rmsnorm(normed, hidden, ptr_at(ptrs, INPUT_LN + layer), H);
+
+  const void* qw = ptr_at(ptrs, FULL_Q + layer);
+  const void* kw = ptr_at(ptrs, FULL_K + layer);
+  const void* vw = ptr_at(ptrs, FULL_V + layer);
+  const void* ow = ptr_at(ptrs, FULL_O + layer);
+  for (int j = 0; j < 2 * FULL_HEADS * HEAD_D; ++j) {
+    float v = dot_bf16(normed, qw, j, H);
+    if (threadIdx.x == 0) qkv[j] = v;
+    __syncthreads();
+  }
+  if (threadIdx.x == 0) {
+    for (int h = 0; h < FULL_HEADS; ++h) {
+      for (int d = 0; d < HEAD_D; ++d) {
+        attn[h * HEAD_D + d] = qkv[h * HEAD_D * 2 + d];
+        attn[FULL_HEADS * HEAD_D + h * HEAD_D + d] = qkv[h * HEAD_D * 2 + HEAD_D + d];
+      }
+    }
+    for (int i = 0; i < 2 * FULL_HEADS * HEAD_D; ++i) qkv[i] = attn[i];
+  }
+  __syncthreads();
+  for (int j = 0; j < KV_HEADS * HEAD_D; ++j) {
+    float kv = dot_bf16(normed, kw, j, H);
+    float vv = dot_bf16(normed, vw, j, H);
+    if (threadIdx.x == 0) {
+      zbuf[j] = kv;
+      zbuf[KV_HEADS * HEAD_D + j] = vv;
+    }
+    __syncthreads();
+  }
+  for (int h = 0; h < FULL_HEADS; ++h) rmsnorm_head(qkv, qkv, ptr_at(ptrs, FULL_QN + layer), h * HEAD_D);
+  for (int h = 0; h < KV_HEADS; ++h) rmsnorm_head(zbuf, zbuf, ptr_at(ptrs, FULL_KN + layer), h * HEAD_D);
+  if (threadIdx.x == 0) apply_rope(qkv, zbuf, position);
+  __syncthreads();
+
+  float* kc = key_cache + static_cast<int64_t>(layer) * MAX_SEQ * KV_HEADS * HEAD_D;
+  float* vc = value_cache + static_cast<int64_t>(layer) * MAX_SEQ * KV_HEADS * HEAD_D;
+  int pos = position < MAX_SEQ ? position : MAX_SEQ - 1;
+  for (int i = threadIdx.x; i < KV_HEADS * HEAD_D; i += blockDim.x) {
+    kc[pos * KV_HEADS * HEAD_D + i] = zbuf[i];
+    vc[pos * KV_HEADS * HEAD_D + i] = zbuf[KV_HEADS * HEAD_D + i];
+  }
+  __syncthreads();
+
+  if (threadIdx.x == 0) for (int h = 0; h < FULL_HEADS; ++h) {
+    int kvh = h / 4;
+    float maxv = -INFINITY;
+    for (int t = 0; t <= pos; ++t) {
+      float s = 0.0f;
+      for (int d = 0; d < HEAD_D; ++d) {
+        s = fmaf(qkv[h * HEAD_D + d], kc[t * KV_HEADS * HEAD_D + kvh * HEAD_D + d], s);
+      }
+      s *= rsqrtf(static_cast<float>(HEAD_D));
+      attn[t] = s;
+      maxv = fmaxf(maxv, s);
+    }
+    float denom = 0.0f;
+    for (int t = 0; t <= pos; ++t) {
+      attn[t] = __expf(attn[t] - maxv);
+      denom += attn[t];
+    }
+    for (int d = 0; d < HEAD_D; ++d) {
+      float o = 0.0f;
+      for (int t = 0; t <= pos; ++t) {
+        o = fmaf(attn[t] / denom, vc[t * KV_HEADS * HEAD_D + kvh * HEAD_D + d], o);
+      }
+      zbuf[h * HEAD_D + d] = o * (1.0f / (1.0f + __expf(-qkv[FULL_HEADS * HEAD_D + h * HEAD_D + d])));
+    }
+  }
+  __syncthreads();
+  for (int i = 0; i < H; ++i) {
+    float v = residual[i] + dot_bf16(zbuf, ow, i, FULL_HEADS * HEAD_D);
+    if (threadIdx.x == 0) hidden[i] = v;
+    __syncthreads();
+  }
+
+  run_mlp(layer, ptrs, hidden, residual, normed, mlp_gate, mlp_up);
+}
+
+__global__ void qwen35_token_kernel(const int64_t* token, const int64_t* position,
+                                    const int64_t* ptrs, const int32_t* layer_types,
+                                    float* hidden, float* residual, float* normed, float* qkv,
+                                    float* zbuf, float* abuf, float* attn, float* mlp_gate,
+                                    float* mlp_up, float* conv_cache, float* recurrent_cache,
+                                    float* key_cache, float* value_cache, int64_t* out_token) {
+  if (blockIdx.x != 0) return;
+
+  const void* embed = ptr_at(ptrs, EMBED);
+  int64_t tok = token[0];
+  for (int i = threadIdx.x; i < H; i += blockDim.x) hidden[i] = bf16_to_float(embed, tok * H + i);
+  __syncthreads();
+
+  int pos = static_cast<int>(position[0]);
+  for (int layer = 0; layer < LAYERS; ++layer) {
+    if (layer_types[layer] == 0) {
+      run_linear_layer(layer, ptrs, pos, hidden, residual, normed, qkv, zbuf, abuf, attn,
+                       mlp_gate, mlp_up, conv_cache, recurrent_cache);
+    } else {
+      run_full_layer(layer, ptrs, pos, hidden, residual, normed, qkv, zbuf, attn, mlp_gate,
+                     mlp_up, key_cache, value_cache);
+    }
+  }
+
+  rmsnorm(normed, hidden, ptr_at(ptrs, FINAL_NORM), H);
+  const void* lm = ptr_at(ptrs, LM_HEAD);
+  float best = -INFINITY;
+  int64_t best_idx = 0;
+  for (int v = 0; v < VOCAB; ++v) {
+    float score = dot_bf16(normed, lm, v, H);
+    if (threadIdx.x == 0 && score > best) {
+      best = score;
+      best_idx = v;
+    }
+    __syncthreads();
+  }
+  if (threadIdx.x == 0) out_token[0] = best_idx;
+}
+
+}  // namespace
+
+void qwen35_token(torch::Tensor token,
+                  torch::Tensor position,
+                  torch::Tensor ptrs,
+                  torch::Tensor layer_types,
+                  torch::Tensor hidden,
+                  torch::Tensor residual,
+                  torch::Tensor normed,
+                  torch::Tensor qkv,
+                  torch::Tensor zbuf,
+                  torch::Tensor abuf,
+                  torch::Tensor attn,
+                  torch::Tensor mlp_gate,
+                  torch::Tensor mlp_up,
+                  torch::Tensor conv_cache,
+                  torch::Tensor recurrent_cache,
+                  torch::Tensor key_cache,
+                  torch::Tensor value_cache,
+                  torch::Tensor out_token) {
+  TORCH_CHECK(token.is_cuda() && position.is_cuda() && ptrs.is_cuda(), "metadata tensors must be CUDA");
+  TORCH_CHECK(out_token.is_cuda() && out_token.scalar_type() == torch::kInt64, "out_token must be CUDA int64");
+  const c10::cuda::CUDAGuard guard(token.device());
+  cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+  qwen35_token_kernel<<<1, 256, 0, stream>>>(
+      token.data_ptr<int64_t>(), position.data_ptr<int64_t>(), ptrs.data_ptr<int64_t>(),
+      layer_types.data_ptr<int32_t>(), hidden.data_ptr<float>(), residual.data_ptr<float>(),
+      normed.data_ptr<float>(), qkv.data_ptr<float>(), zbuf.data_ptr<float>(), abuf.data_ptr<float>(),
+      attn.data_ptr<float>(), mlp_gate.data_ptr<float>(), mlp_up.data_ptr<float>(),
+      conv_cache.data_ptr<float>(), recurrent_cache.data_ptr<float>(), key_cache.data_ptr<float>(),
+      value_cache.data_ptr<float>(), out_token.data_ptr<int64_t>());
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
