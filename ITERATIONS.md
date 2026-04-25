@@ -8,6 +8,7 @@
 |------|-------|---------|--------------|--------|
 | baseline | Native full-token CUDA baseline | 0.0503x | 150.0249 s total decode | correct |
 | 1 | Cooperative LM-head argmax | 0.0707x | 107.3984 s total decode | improved |
+| 2 | 160-block LM-head split reverted | 0.0700x | 107.6967 s total decode | no-change |
 
 ## Iterations
 
@@ -37,6 +38,20 @@
   - Correct detail: matched
 - **Analysis:** The change reduced total native decode time by about 28.4% versus the native baseline while preserving exact compared token IDs. The remaining bottleneck is the serialized per-layer matvec stack and linear-attention recurrence.
 - **Next:** Parallelize the per-layer projection/output matvecs across more blocks or split the largest MLP/projection stages into cooperative phases.
+
+### Iter 2 — 160-block LM-head split reverted
+
+- **Hypothesis:** Increasing the cooperative LM-head split from 80 to 160 blocks could improve vocab argmax parallelism.
+- **Changes:** Temporarily changed the cooperative grid and partial buffers to 160 blocks, then reverted to 80 blocks after the short check regressed.
+- **Bench:** `bash scripts/bench.sh iter-2` on the restored 80-block state
+  - Compiled: True
+  - Correct: True
+  - HuggingFace total decode: 7.5425 s
+  - Target total decode: 107.6967 s
+  - Speedup: 0.0700x
+  - Correct detail: matched
+- **Analysis:** The 160-block smoke run was correct but slower, likely from cooperative launch scheduling/occupancy overhead. The committed code remains the Iter 1 implementation.
+- **Next:** Focus on matvec parallelism inside transformer layers instead of further increasing LM-head block count.
 
 <!-- Template — copy for each new iteration:
 
