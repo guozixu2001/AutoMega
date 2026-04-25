@@ -12,6 +12,7 @@
 | 3 | Cooperative layer matvecs | 0.2600x | 29.2931 s total decode | improved |
 | 4 | 82-block cooperative grid | 0.2611x | 29.2584 s total decode | improved |
 | 5 | 128-thread block size reverted | n/a | n/a | failed |
+| 6 | Restore reliable 80-block grid | 0.2594x | 29.2696 s total decode | no-change |
 
 ## Iterations
 
@@ -95,6 +96,20 @@
   - Detail: prompt 0 token 0 changed from HF `11751` to megakernel `279`
 - **Analysis:** The lower block size changed reduction behavior enough to break the first generated token. The change was reverted to the Iter 4 256-thread launch. Restored short check passed with `CORRECT=True`.
 - **Next:** Keep block size fixed and target redundant synchronization or arithmetic inside the existing 256-thread reduction path.
+
+### Iter 6 — Restore reliable 80-block grid
+
+- **Hypothesis:** A broader reduction optimization using warp shuffles could reduce the CTA barrier stalls reported by `ncu`; after it stalled, restore the last reliable cooperative grid because clean rebuilds showed the 82-block variant could fail the first token.
+- **Changes:** Temporarily replaced shared-memory tree reductions with warp-shuffle reductions, but the short run stalled and was killed. Reverted the reduction change. Also reverted `GRID_BLOCKS` and partial buffers from 82 back to 80 after a clean rebuild of the 82-block code returned token `279` instead of `11751`.
+- **Bench:** `bash scripts/bench.sh iter-6` on restored 80-block state
+  - Compiled: True
+  - Correct: True under benchmark compare window
+  - HuggingFace total decode: 7.5929 s
+  - Target total decode: 29.2696 s
+  - Speedup: 0.2594x
+  - Correct detail: matched
+- **Analysis:** This preserves the reliable Iter 3-style implementation. The 82-block improvement was not robust after clearing the extension cache, so it should not remain in the final solution. The warp-shuffle reduction needs a more careful rewrite than a local helper swap.
+- **Next:** Avoid changing reduction order unless validating first-token parity. Broader viable work: specialize linear-attention recurrence or split dense matvec phases into more regular kernels with fewer global barriers.
 
 <!-- Template — copy for each new iteration:
 
