@@ -391,19 +391,45 @@ __global__ void qwen35_token_kernel(const int64_t* token, const int64_t* positio
   grid.sync();
 
   const void* lm = ptr_at(ptrs, LM_HEAD);
+  __shared__ float block_vals[WARPS_PER_BLOCK];
+  __shared__ int64_t block_idxs[WARPS_PER_BLOCK];
+  int warp_id = threadIdx.x >> 5;
+  int lane = threadIdx.x & 31;
   float best = -INFINITY;
   int64_t best_idx = 0;
-  for (int v = blockIdx.x; v < VOCAB; v += gridDim.x) {
-    float score = dot_bf16(normed, lm, v, H);
-    if (threadIdx.x == 0 && score > best) {
+  for (int v = blockIdx.x * WARPS_PER_BLOCK + warp_id; v < VOCAB;
+       v += gridDim.x * WARPS_PER_BLOCK) {
+    float score = 0.0f;
+    int64_t off = static_cast<int64_t>(v) * H;
+    for (int i = lane; i < H; i += 32) {
+      score = fmaf(normed[i], bf16_to_float(lm, off + i), score);
+    }
+    score = warp_sum(score);
+    if (lane == 0 && score > best) {
       best = score;
       best_idx = v;
     }
-    __syncthreads();
   }
   if (threadIdx.x == 0) {
-    partial_vals[blockIdx.x] = best;
-    partial_idxs[blockIdx.x] = best_idx;
+    block_vals[0] = -INFINITY;
+    block_idxs[0] = 0;
+  }
+  if (lane == 0) {
+    block_vals[warp_id] = best;
+    block_idxs[warp_id] = best_idx;
+  }
+  __syncthreads();
+  if (threadIdx.x == 0) {
+    float bbest = block_vals[0];
+    int64_t bidx = block_idxs[0];
+    for (int i = 1; i < WARPS_PER_BLOCK; ++i) {
+      if (block_vals[i] > bbest) {
+        bbest = block_vals[i];
+        bidx = block_idxs[i];
+      }
+    }
+    partial_vals[blockIdx.x] = bbest;
+    partial_idxs[blockIdx.x] = bidx;
   }
   grid.sync();
   if (blockIdx.x == 0 && threadIdx.x == 0) {

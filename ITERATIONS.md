@@ -14,6 +14,7 @@
 | 5 | 128-thread block size reverted | n/a | n/a | failed |
 | 6 | Restore reliable 80-block grid | 0.2594x | 29.2696 s total decode | no-change |
 | 7 | Warp-per-row matvec scheduler | 0.2589x | 28.5880 s total decode | improved |
+| 8 | Warp-per-row LM head | 0.2824x | 28.0632 s total decode | improved |
 
 ## Iterations
 
@@ -125,6 +126,20 @@
   - Correct detail: matched
 - **Analysis:** Improved target total decode versus Iter 6 from 29.2696 s to 28.5880 s. Benchmark first-4-token correctness is preserved; later tokens still diverge, so numerical drift remains.
 - **Next:** Profile the new scheduler or target remaining serialized sections: linear-attention convolution/recurrent update, full-attention softmax, and final LM-head dot loop.
+
+### Iter 8 — Warp-per-row LM head
+
+- **Hypothesis:** The final LM-head argmax still used one CTA per vocab row and repeated CTA reductions. Reusing the warp-per-row approach for vocab rows should reduce CTA barriers in the final projection/search.
+- **Changes:** Rewrote the final LM-head dot/argmax loop so each warp evaluates one vocab row, each block reduces 8 warp-local candidates, and the cooperative grid reduces block candidates.
+- **Bench:** `bash scripts/bench.sh iter-8`
+  - Compiled: True
+  - Correct: True under benchmark compare window
+  - HuggingFace total decode: 7.9264 s
+  - Target total decode: 28.0632 s
+  - Speedup: 0.2824x
+  - Correct detail: matched
+- **Analysis:** Improved target total decode versus Iter 7 from 28.5880 s to 28.0632 s. Later-token divergence remains outside the benchmark compare window.
+- **Next:** Optimize serialized per-token linear-attention recurrence and full-attention softmax sections, which still run mostly on one CTA/thread.
 
 <!-- Template — copy for each new iteration:
 
