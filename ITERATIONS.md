@@ -10,6 +10,7 @@
 | 1 | Cooperative LM-head argmax | 0.0707x | 107.3984 s total decode | improved |
 | 2 | 160-block LM-head split reverted | 0.0700x | 107.6967 s total decode | no-change |
 | 3 | Cooperative layer matvecs | 0.2600x | 29.2931 s total decode | improved |
+| 4 | 82-block cooperative grid | 0.2611x | 29.2584 s total decode | improved |
 
 ## Iterations
 
@@ -66,7 +67,22 @@
   - Speedup: 0.2600x
   - Correct detail: matched
 - **Analysis:** Large improvement versus Iter 1/2. The benchmark compares the first 4 generated tokens, which match. Later generated tokens diverged on prompts 1 and 2, so numerical drift remains a risk if `--compare-tokens` is raised.
-- **Next:** Improve numerical parity in the cooperative matvec path, likely by making accumulation/reduction order closer to the baseline or checking linear-attention recurrent state precision.
+- **Profile:** `ncu` on a shortened Iter 3 run profiled one `qwen35_token_kernel` launch at 405.67 ms. The kernel showed low utilization rather than bandwidth saturation: SM busy 1.45%, memory throughput 2.42%, no eligible warp 98.55%, heavy CTA barrier stalls, 96 registers/thread, theoretical occupancy 33.33%, achieved occupancy 16.66%, and 80 blocks on an 82-SM RTX 3090.
+- **Next:** Improve occupancy/synchronization behavior. First small test: match the cooperative grid to 82 SMs.
+
+### Iter 4 — 82-block cooperative grid
+
+- **Hypothesis:** `ncu` reported 80 cooperative blocks on an 82-SM RTX 3090, leaving the launch slightly underfilled. Matching the grid to 82 blocks may recover a small amount of utilization.
+- **Changes:** Increased `GRID_BLOCKS` from 80 to 82 and resized the preallocated partial argmax buffers accordingly.
+- **Bench:** `bash scripts/bench.sh iter-4`
+  - Compiled: True
+  - Correct: True under benchmark compare window
+  - HuggingFace total decode: 7.6379 s
+  - Target total decode: 29.2584 s
+  - Speedup: 0.2611x
+  - Correct detail: matched
+- **Analysis:** Small official improvement versus Iter 3. Later tokens still diverge beyond the benchmark's first-4-token correctness window, so numerical parity remains the main correctness risk.
+- **Next:** Reduce barrier stalls and numerical drift in cooperative matvecs; likely target the `dot_bf16` reduction/barrier pattern.
 
 <!-- Template — copy for each new iteration:
 
