@@ -13,6 +13,7 @@
 | 4 | 82-block cooperative grid | 0.2611x | 29.2584 s total decode | improved |
 | 5 | 128-thread block size reverted | n/a | n/a | failed |
 | 6 | Restore reliable 80-block grid | 0.2594x | 29.2696 s total decode | no-change |
+| 7 | Warp-per-row matvec scheduler | 0.2589x | 28.5880 s total decode | improved |
 
 ## Iterations
 
@@ -110,6 +111,20 @@
   - Correct detail: matched
 - **Analysis:** This preserves the reliable Iter 3-style implementation. The 82-block improvement was not robust after clearing the extension cache, so it should not remain in the final solution. The warp-shuffle reduction needs a more careful rewrite than a local helper swap.
 - **Next:** Avoid changing reduction order unless validating first-token parity. Broader viable work: specialize linear-attention recurrence or split dense matvec phases into more regular kernels with fewer global barriers.
+
+### Iter 7 — Warp-per-row matvec scheduler
+
+- **Hypothesis:** One CTA per output row creates many CTA-wide reductions and barriers. Assigning one warp per output row lets each block compute 8 rows, uses warp shuffle reductions, and reduces row-sweep synchronization in projection and MLP matvecs.
+- **Changes:** Reworked `matvec_grid()` so each block uses 8 warps for 8 independent output rows instead of using the full CTA for one row. Kept the original CTA reduction helper for scalar/full-kernel locations outside `matvec_grid()`.
+- **Bench:** `bash scripts/bench.sh iter-7`
+  - Compiled: True
+  - Correct: True under benchmark compare window
+  - HuggingFace total decode: 7.4003 s
+  - Target total decode: 28.5880 s
+  - Speedup: 0.2589x
+  - Correct detail: matched
+- **Analysis:** Improved target total decode versus Iter 6 from 29.2696 s to 28.5880 s. Benchmark first-4-token correctness is preserved; later tokens still diverge, so numerical drift remains.
+- **Next:** Profile the new scheduler or target remaining serialized sections: linear-attention convolution/recurrent update, full-attention softmax, and final LM-head dot loop.
 
 <!-- Template — copy for each new iteration:
 

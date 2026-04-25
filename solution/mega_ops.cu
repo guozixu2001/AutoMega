@@ -24,6 +24,7 @@ constexpr int HEAD_D = 256;
 constexpr int ROT_D = 64;
 constexpr int MAX_SEQ = 128;
 constexpr int GRID_BLOCKS = 80;
+constexpr int WARPS_PER_BLOCK = 8;
 constexpr float EPS = 1.0e-6f;
 constexpr float ROPE_THETA = 10000000.0f;
 
@@ -71,6 +72,13 @@ __device__ __forceinline__ float softplus(float x) {
   return x > 20.0f ? x : log1pf(__expf(x));
 }
 
+__device__ __forceinline__ float warp_sum(float v) {
+  for (int offset = 16; offset > 0; offset >>= 1) {
+    v += __shfl_down_sync(0xffffffff, v, offset);
+  }
+  return v;
+}
+
 __device__ float dot_bf16(const float* x, const void* w, int row, int n) {
   __shared__ float red[256];
   float sum = 0.0f;
@@ -89,10 +97,17 @@ __device__ float dot_bf16(const float* x, const void* w, int row, int n) {
 
 __device__ void matvec_grid(float* out, const float* x, const void* w, int out_dim, int in_dim,
                             cg::grid_group grid) {
-  for (int row = blockIdx.x; row < out_dim; row += gridDim.x) {
-    float v = dot_bf16(x, w, row, in_dim);
-    if (threadIdx.x == 0) out[row] = v;
-    __syncthreads();
+  int warp_id = threadIdx.x >> 5;
+  int lane = threadIdx.x & 31;
+  for (int row = blockIdx.x * WARPS_PER_BLOCK + warp_id; row < out_dim;
+       row += gridDim.x * WARPS_PER_BLOCK) {
+    float sum = 0.0f;
+    int64_t off = static_cast<int64_t>(row) * in_dim;
+    for (int i = lane; i < in_dim; i += 32) {
+      sum = fmaf(x[i], bf16_to_float(w, off + i), sum);
+    }
+    sum = warp_sum(sum);
+    if (lane == 0) out[row] = sum;
   }
   grid.sync();
 }
