@@ -19,6 +19,7 @@
 | 10 | Parallel linear gated RMSNorm | 1.5832x | 4.8309 s total decode | not retained |
 | 11 | Revert gated RMSNorm for clean correctness | 1.7132x | 5.1357 s total decode | no-change |
 | 12 | Register cap reverted | 1.4689x | 5.1322 s total decode | failed |
+| 13 | Parallel full-attention softmax | 1.7423x | 4.3727 s total decode | improved |
 
 ## Iterations
 
@@ -202,6 +203,20 @@
   - Speedup: 1.4689x
 - **Analysis:** Register capping broke correctness on the official benchmark and was reverted. The restored retained state remains correct and faster than HuggingFace.
 - **Next:** No low-risk compiler flag changes remain; further speedups require deeper rewrites of full-attention softmax or exact-parity work.
+
+### Iter 13 — Parallel full-attention softmax
+
+- **Hypothesis:** The full-attention score/softmax/value accumulation was still serialized over heads and head dimensions. Parallelizing it per attention head should reduce remaining serial work in the six full-attention layers.
+- **Changes:** Rewrote the full-attention section so blocks 0-7 compute attention heads in parallel. Each head block reduces QK scores over `head_dim`, stores per-head softmax scratch in `attn[h * MAX_SEQ + t]`, and computes the value accumulation across head dimensions.
+- **Bench:** `bash scripts/bench.sh iter-13`
+  - Compiled: True
+  - Correct: True under benchmark compare window
+  - HuggingFace total decode: 7.6187 s
+  - Target total decode: 4.3727 s
+  - Speedup: 1.7423x
+  - Correct detail: matched
+- **Analysis:** Best retained result so far. Target total decode improved from the reliable restored value around 5.13 s to 4.37 s.
+- **Next:** Remaining risky direction is exact parity beyond the benchmark's 4-token window; further speedups are likely smaller without a larger redesign of matvecs/tensor-core use.
 
 <!-- Template — copy for each new iteration:
 

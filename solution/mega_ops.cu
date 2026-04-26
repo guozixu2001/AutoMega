@@ -328,27 +328,43 @@ __device__ void run_full_layer(int layer, const int64_t* ptrs, cg::grid_group gr
   }
   grid.sync();
 
-  if (blockIdx.x == 0 && threadIdx.x == 0) for (int h = 0; h < FULL_HEADS; ++h) {
+  __shared__ float full_red[256];
+  if (blockIdx.x < FULL_HEADS) {
+    int h = blockIdx.x;
     int kvh = h / 4;
     float maxv = -INFINITY;
     for (int t = 0; t <= pos; ++t) {
       float s = 0.0f;
-      for (int d = 0; d < HEAD_D; ++d) {
+      for (int d = threadIdx.x; d < HEAD_D; d += blockDim.x) {
         s = fmaf(qkv[h * HEAD_D + d], kc[t * KV_HEADS * HEAD_D + kvh * HEAD_D + d], s);
       }
-      s *= rsqrtf(static_cast<float>(HEAD_D));
-      attn[t] = s;
-      maxv = fmaxf(maxv, s);
+      full_red[threadIdx.x] = s;
+      __syncthreads();
+      for (int stride = blockDim.x / 2; stride > 0; stride >>= 1) {
+        if (threadIdx.x < stride) full_red[threadIdx.x] += full_red[threadIdx.x + stride];
+        __syncthreads();
+      }
+      if (threadIdx.x == 0) {
+        float score = full_red[0] * rsqrtf(static_cast<float>(HEAD_D));
+        attn[h * MAX_SEQ + t] = score;
+        maxv = fmaxf(maxv, score);
+      }
+      __syncthreads();
     }
-    float denom = 0.0f;
-    for (int t = 0; t <= pos; ++t) {
-      attn[t] = __expf(attn[t] - maxv);
-      denom += attn[t];
+    if (threadIdx.x == 0) {
+      float denom = 0.0f;
+      for (int t = 0; t <= pos; ++t) {
+        float p = __expf(attn[h * MAX_SEQ + t] - maxv);
+        attn[h * MAX_SEQ + t] = p;
+        denom += p;
+      }
+      full_red[0] = 1.0f / denom;
     }
-    for (int d = 0; d < HEAD_D; ++d) {
+    __syncthreads();
+    for (int d = threadIdx.x; d < HEAD_D; d += blockDim.x) {
       float o = 0.0f;
       for (int t = 0; t <= pos; ++t) {
-        o = fmaf(attn[t] / denom, vc[t * KV_HEADS * HEAD_D + kvh * HEAD_D + d], o);
+        o = fmaf(attn[h * MAX_SEQ + t] * full_red[0], vc[t * KV_HEADS * HEAD_D + kvh * HEAD_D + d], o);
       }
       zbuf[h * HEAD_D + d] = o * (1.0f / (1.0f + __expf(-qkv[FULL_HEADS * HEAD_D + h * HEAD_D + d])));
     }
