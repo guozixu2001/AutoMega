@@ -4,22 +4,47 @@
 
 <!-- Append one row per iteration. Status: improved / no-change / regression / failed -->
 
-| Iter | Title | Speedup(mean) | Runtime(mean) | Status |
-|------|-------|---------|--------------|--------|
-| baseline | Native full-token CUDA baseline | 0.0503x | 150.0249 s total decode | correct |
-| 1 | Cooperative LM-head argmax | 0.0707x | 107.3984 s total decode | improved |
-| 2 | 160-block LM-head split reverted | 0.0700x | 107.6967 s total decode | no-change |
-| 3 | Cooperative layer matvecs | 0.2600x | 29.2931 s total decode | improved |
-| 4 | 82-block cooperative grid | 0.2611x | 29.2584 s total decode | improved |
-| 5 | 128-thread block size reverted | n/a | n/a | failed |
-| 6 | Restore reliable 80-block grid | 0.2594x | 29.2696 s total decode | no-change |
-| 7 | Warp-per-row matvec scheduler | 0.2589x | 28.5880 s total decode | improved |
-| 8 | Warp-per-row LM head | 0.2824x | 28.0632 s total decode | improved |
-| 9 | Parallel linear-attention recurrence | 1.7115x | 5.1341 s total decode | improved |
-| 10 | Parallel linear gated RMSNorm | 1.5832x | 4.8309 s total decode | not retained |
-| 11 | Revert gated RMSNorm for clean correctness | 1.7132x | 5.1357 s total decode | no-change |
-| 12 | Register cap reverted | 1.4689x | 5.1322 s total decode | failed |
-| 13 | Parallel full-attention softmax | 1.7423x | 4.3727 s total decode | improved |
+Rows through Iter 25 report speedup against the HuggingFace reference used at
+the time. Rows from Iter 26 onward report AutoMega relative speed against the
+default `luce-megakernel` reference, after benchmark fairness fixes and warmup
+were added. These two groups should not be compared as the same metric.
+
+| Iter | Title | Metric | Runtime | Status |
+|------|-------|--------|---------|--------|
+| baseline | Native full-token CUDA baseline | 0.0503x vs HF | 150.0249 s total decode | correct |
+| 1 | Cooperative LM-head argmax | 0.0707x vs HF | 107.3984 s total decode | improved |
+| 2 | 160-block LM-head split reverted | 0.0700x vs HF | 107.6967 s total decode | no-change |
+| 3 | Cooperative layer matvecs | 0.2600x vs HF | 29.2931 s total decode | improved |
+| 4 | 82-block cooperative grid | 0.2611x vs HF | 29.2584 s total decode | improved |
+| 5 | 128-thread block size reverted | n/a | n/a | failed/reverted |
+| 6 | Restore reliable 80-block grid | 0.2594x vs HF | 29.2696 s total decode | no-change |
+| 7 | Warp-per-row matvec scheduler | 0.2589x vs HF | 28.5880 s total decode | improved |
+| 8 | Warp-per-row LM head | 0.2824x vs HF | 28.0632 s total decode | improved |
+| 9 | Parallel linear-attention recurrence | 1.7115x vs HF | 5.1341 s total decode | improved |
+| 10 | Parallel linear gated RMSNorm | 1.5832x vs HF | 4.8309 s total decode | not retained |
+| 11 | Revert gated RMSNorm for clean correctness | 1.7132x vs HF | 5.1357 s total decode | no-change |
+| 12 | Register cap reverted | 1.4689x vs HF | 5.1322 s restored total decode | failed/reverted |
+| 13 | Parallel full-attention softmax | 1.7423x vs HF | 4.3727 s total decode | improved |
+| 14 | Reuse linear-attention q/k norm scales | 1.7255x vs HF | 4.4135 s total decode | regression/reverted |
+| 15 | Single-owner full-attention QK RMSNorm | 1.7525x vs HF | 4.3799 s total decode | no-change/reverted |
+| 16 | Fill all SMs with 82 cooperative blocks | 1.7358x vs HF | 4.3790 s total decode | no-change |
+| 17 | Parallel full-attention RoPE | 1.7842x vs HF | 4.3194 s total decode | improved |
+| 18 | Constant-memory RoPE inverse frequencies | 1.7699x vs HF | 4.3146 s total decode | improved |
+| 19 | Parallel linear-attention depthwise conv | 9.1865x vs HF | 0.8571 s total decode | improved |
+| 20 | Parallel linear gated RMSNorm | 11.8644x vs HF | 0.6407 s total decode | improved |
+| 21 | Fix partial reduction buffer sizing | 13.9416x vs HF | 0.6415 s total decode | safety/no-change |
+| 22 | Try 164 cooperative blocks | 7.7202x vs HF | 0.9990 s total decode | regression/reverted |
+| 23 | Precompute linear recurrent beta/decay | 12.2598x vs HF | 0.6176 s total decode | improved |
+| 24 | Reverted q/k in-place normalization | n/a | 0.6263 s restored total decode | failed/reverted |
+| 25 | Reverted half-warp LM head rows | 10.0277x vs HF | 0.7684 s total decode | regression/reverted |
+| 26 | 512-thread cooperative blocks | 0.4282x vs luce | 0.5329 s total decode, 180.13 tok/s | improved |
+| 27 | Reverted 1024-thread cooperative blocks | 0.3943x vs luce | 0.5777 s total decode, 166.18 tok/s | regression/reverted |
+| 28 | Reverted warp-cooperative DeltaNet recurrence | 0.4262x vs luce | 0.5353 s total decode, 179.33 tok/s | regression/reverted |
+| 29 | Vectorized bf16 matvec weight loads | 0.4475x vs luce | 0.5101 s total decode, 188.19 tok/s | improved/retained |
+
+Current retained best after Iter 29: correct under the luce-reference standard
+benchmark, correct against HuggingFace in a short verification run, and
+`188.19 tok/s` / `0.5101 s` total decode in the standard benchmark.
 
 ## Iterations
 

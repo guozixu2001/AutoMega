@@ -24,16 +24,11 @@ the benchmark, or specialize to fixed prompts.
 Run the standard benchmark:
 
 ```bash
-bash scripts/bench.sh baseline-check
+python3 generate.py "The capital of France is" --max-new-tokens 16 --show-token-ids
 ```
 
-Run a short direct benchmark:
-
 ```bash
-python3 bench/benchmark.py \
-  --decode-tokens 4 \
-  --compare-tokens 4 \
-  --prompt "The capital of France is"
+bash scripts/bench.sh baseline-check
 ```
 
 Compare against HuggingFace instead of luce:
@@ -46,11 +41,6 @@ python3 bench/benchmark.py \
   --prompt "The capital of France is"
 ```
 
-Generate from a custom prompt and compare AutoMega with HuggingFace:
-
-```bash
-python3 generate.py --prompt "Explain CUDA cooperative groups in one sentence."
-```
 
 ## Agent Workflow
 
