@@ -218,6 +218,25 @@
 - **Analysis:** Best retained result so far. Target total decode improved from the reliable restored value around 5.13 s to 4.37 s.
 - **Next:** Remaining risky direction is exact parity beyond the benchmark's 4-token window; further speedups are likely smaller without a larger redesign of matvecs/tensor-core use.
 
+### Iter 14 — Reuse linear-attention q/k norm scales
+
+- **Hypothesis:** The grid-parallel GatedDeltaNet recurrent update recomputed the same query/key norm scales for every value column. Computing those scales once per head and reusing them should reduce redundant arithmetic in the linear-attention layers.
+- **Changes:** Temporarily used `mlp_gate` scratch to store one query and key norm scale per linear-attention head before the recurrent update, then read those scales inside the `(head, value_dim)` grid-parallel loop.
+- **Smoke:** Clean extension rebuild with `DECODE_TOKENS=4 python3 bench/benchmark.py --model-name Qwen/Qwen3.5-0.8B --prompt 'The capital of France is' --compare-tokens 4`
+  - Correct: True
+  - HuggingFace total decode: 1.1266 s
+  - Target total decode: 0.1827 s
+  - Speedup: 6.1656x
+- **Bench:** `bash scripts/bench.sh iter-14`
+  - Compiled: True
+  - Correct: True under benchmark compare window
+  - HuggingFace total decode: 7.6156 s
+  - Target total decode: 4.4135 s
+  - Speedup: 1.7255x
+  - Correct detail: matched
+- **Analysis:** Correctness held, but the extra cooperative-grid synchronization and scratch traffic outweighed the saved arithmetic. This regressed versus Iter 13's retained 4.3727 s target decode, so the solution change was reverted.
+- **Next:** Look for lower-synchronization changes in already-parallel sections, or use profiling to target the next largest retained cost.
+
 <!-- Template — copy for each new iteration:
 
 ### Iter N — Short title
