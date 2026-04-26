@@ -313,8 +313,12 @@ __device__ void run_full_layer(int layer, const int64_t* ptrs, cg::grid_group gr
   grid.sync();
   matvec_grid(zbuf, normed, kw, KV_HEADS * HEAD_D, H, grid);
   matvec_grid(zbuf + KV_HEADS * HEAD_D, normed, vw, KV_HEADS * HEAD_D, H, grid);
-  for (int h = 0; h < FULL_HEADS; ++h) rmsnorm_head(qkv, qkv, ptr_at(ptrs, FULL_QN + layer), h * HEAD_D);
-  for (int h = 0; h < KV_HEADS; ++h) rmsnorm_head(zbuf, zbuf, ptr_at(ptrs, FULL_KN + layer), h * HEAD_D);
+  if (blockIdx.x < FULL_HEADS) {
+    rmsnorm_head(qkv, qkv, ptr_at(ptrs, FULL_QN + layer), blockIdx.x * HEAD_D);
+  } else if (blockIdx.x < FULL_HEADS + KV_HEADS) {
+    int h = blockIdx.x - FULL_HEADS;
+    rmsnorm_head(zbuf, zbuf, ptr_at(ptrs, FULL_KN + layer), h * HEAD_D);
+  }
   grid.sync();
   if (blockIdx.x == 0 && threadIdx.x == 0) apply_rope(qkv, zbuf, position);
   grid.sync();

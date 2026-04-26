@@ -237,6 +237,31 @@
 - **Analysis:** Correctness held, but the extra cooperative-grid synchronization and scratch traffic outweighed the saved arithmetic. This regressed versus Iter 13's retained 4.3727 s target decode, so the solution change was reverted.
 - **Next:** Look for lower-synchronization changes in already-parallel sections, or use profiling to target the next largest retained cost.
 
+### Iter 15 — Single-owner full-attention QK RMSNorm
+
+- **Hypothesis:** In full-attention layers, every cooperative block redundantly computed and wrote every Q/K RMSNorm head. Assigning one block per Q/K head should remove redundant work and avoid same-address races without adding a grid synchronization.
+- **Changes:** Changed full-attention Q/K head RMSNorm so blocks 0-7 own the eight query heads and blocks 8-9 own the two key heads. Other blocks skip this phase and wait at the existing `grid.sync()`.
+- **Smoke:** Clean extension rebuild with `DECODE_TOKENS=4 python3 bench/benchmark.py --model-name Qwen/Qwen3.5-0.8B --prompt 'The capital of France is' --compare-tokens 4`
+  - Correct: True
+  - HuggingFace total decode: 1.1276 s
+  - Target total decode: 0.1849 s
+  - Speedup: 6.0990x
+- **Bench:** `bash scripts/bench.sh iter-15`
+  - Compiled: True
+  - Correct: True under benchmark compare window
+  - HuggingFace total decode: 7.6757 s
+  - Target total decode: 4.3799 s
+  - Speedup: 1.7525x
+  - Correct detail: matched
+- **Strict compare:** `python3 bench/benchmark.py --decode-tokens 32 --compare-tokens 32`
+  - Correct: True
+  - HuggingFace total decode: 7.9422 s
+  - Target total decode: 4.3870 s
+  - Speedup: 1.8104x
+  - Correct detail: matched
+- **Analysis:** Runtime is roughly tied with Iter 13 within run noise, but this removes redundant writes and restores exact 32-token parity for the benchmark prompts. The change is retained for correctness robustness.
+- **Next:** Profile the retained kernel again; likely remaining costs are matvec_grid weight bandwidth, LM-head projection, and the linear-attention recurrent update.
+
 <!-- Template — copy for each new iteration:
 
 ### Iter N — Short title
