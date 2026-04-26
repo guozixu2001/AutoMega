@@ -26,7 +26,7 @@ cd .. && python3 bench/benchmark.py --no-local-files-only 2>&1 | tee _bench_outp
 
 - Batch size: `batch=1`
 - Context: short prompts only
-- Reference backend: HuggingFace
+- Reference backend: `luce-megakernel` by default (`--reference-backend hf` keeps the HuggingFace fallback available)
 - Target backend: `solution/benchmark_adapter.py` calling the megakernel implementation
 - Single model, single GPU
 - No tensor parallelism
@@ -35,15 +35,18 @@ cd .. && python3 bench/benchmark.py --no-local-files-only 2>&1 | tee _bench_outp
 
 ## Correctness
 
-The benchmark uses deterministic greedy decode and compares generated token ids against HuggingFace.
+The benchmark uses deterministic greedy decode and compares generated token ids against the selected reference backend.
 
 Defaults:
 
+- `--reference-backend luce`
+- `--context-len 32`
 - `--decode-tokens 32`
 - `--compare-tokens 4`
+- `--warmup-runs 1`
 - `--dtype bfloat16`
 
-Correctness requires at least the first 4 generated tokens to match HuggingFace. The script prints:
+Correctness requires at least the first 4 generated tokens to match the reference. The script prints:
 
 ```text
 CORRECT=True
@@ -108,8 +111,8 @@ CORRECT_DETAIL=matched
 TTFT_SPEEDUP=...
 DECODE_TOKS_PER_S_SPEEDUP=...
 TOTAL_DECODE_SPEEDUP=...
-HF_TOKENS=...
+REFERENCE_TOKENS=...
 MEGAKERNEL_TOKENS=...
 ```
 
-Use `TOTAL_DECODE_SPEEDUP` and `DECODE_TOKS_PER_S_SPEEDUP` as the main optimization metrics after correctness passes.
+When the reference is luce, `TOTAL_DECODE_SPEEDUP` below 1 means AutoMega is slower than luce. Use `DECODE_TOKS_PER_S_SPEEDUP` and `TOTAL_DECODE_SPEEDUP` as relative metrics after correctness passes.

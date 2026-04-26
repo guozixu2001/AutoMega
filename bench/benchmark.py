@@ -1,7 +1,8 @@
-"""Batch=1 short-context benchmark for Qwen3.5-0.8B megakernel vs HuggingFace.
+"""Batch=1 short-context benchmark for Qwen3.5-0.8B megakernel.
 
-This benchmark compares a solution megakernel against HuggingFace on a single GPU,
-batch=1, short prompts, deterministic greedy decode.
+This benchmark compares the solution megakernel against luce-megakernel by default
+on a single GPU, batch=1, short prompts, deterministic greedy decode. A
+HuggingFace reference remains available with ``--reference-backend hf``.
 
 Required solution interface
 ---------------------------
@@ -41,6 +42,7 @@ os.environ.setdefault("TRANSFORMERS_OFFLINE", "1")
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 SOLUTION_DIR = REPO_ROOT / "solution"
+DEFAULT_LUCE_DIR = Path(os.environ.get("LUCE_MEGAKERNEL_DIR", "/home/guozixu/github/luce-megakernel"))
 DEFAULT_MODEL_NAME = os.environ.get("QWEN_MODEL_NAME", "Qwen/Qwen3.5-0.8B")
 DEFAULT_PROMPTS = [
     "The capital of France is",
@@ -121,9 +123,29 @@ def _load_hf(model_name: str, local_files_only: bool, dtype: torch.dtype):
     return model, tokenizer
 
 
+def _load_tokenizer(model_name: str, local_files_only: bool):
+    from transformers import AutoTokenizer
+
+    return AutoTokenizer.from_pretrained(model_name, local_files_only=local_files_only)
+
+
+def _prompt_input_ids(tokenizer, prompt: str, context_len: int = 0) -> List[int]:
+    text = prompt
+    input_ids = tokenizer.encode(text, add_special_tokens=False)
+    if context_len > 0:
+        while len(input_ids) < context_len:
+            text += prompt
+            input_ids = tokenizer.encode(text, add_special_tokens=False)
+        input_ids = input_ids[:context_len]
+    input_ids = [int(x) for x in input_ids]
+    if not input_ids:
+        raise ValueError("prompt produced no tokens")
+    return input_ids
+
+
 @torch.no_grad()
-def _hf_generate_one(model, tokenizer, prompt: str, decode_tokens: int) -> Dict[str, Any]:
-    input_ids = tokenizer(prompt, return_tensors="pt").input_ids.to("cuda")
+def _hf_generate_one(model, tokenizer, prompt: str, decode_tokens: int, args) -> Dict[str, Any]:
+    input_ids = torch.tensor([_prompt_input_ids(tokenizer, prompt, args.context_len)], dtype=torch.long, device="cuda")
 
     past = None
     if input_ids.shape[1] > 1:
@@ -169,10 +191,10 @@ def _run_hf(args) -> tuple[RunResult, Any]:
     try:
         for _ in range(args.warmup_runs):
             for prompt in args.prompts:
-                _hf_generate_one(model, tokenizer, prompt, args.decode_tokens)
+                _hf_generate_one(model, tokenizer, prompt, args.decode_tokens, args)
         _reset_peak_memory()
         for prompt in args.prompts:
-            per_prompt.append(_hf_generate_one(model, tokenizer, prompt, args.decode_tokens))
+            per_prompt.append(_hf_generate_one(model, tokenizer, prompt, args.decode_tokens, args))
     except Exception as exc:
         return RunResult("HuggingFace", False, None, None, None, None, None, None, f"run error: {exc}"), tokenizer
 
@@ -195,6 +217,93 @@ def _run_hf(args) -> tuple[RunResult, Any]:
         memory_bytes,
         token_ids,
     ), tokenizer
+
+
+def _load_luce(args):
+    luce_dir = Path(args.luce_dir).resolve()
+    if not luce_dir.exists():
+        raise FileNotFoundError(f"luce-megakernel path does not exist: {luce_dir}")
+    sys.path.insert(0, str(luce_dir))
+    try:
+        from model import Decoder
+    finally:
+        try:
+            sys.path.remove(str(luce_dir))
+        except ValueError:
+            pass
+    return Decoder(model_name=args.model_name, verbose=bool(args.verbose_luce_load))
+
+
+@torch.inference_mode()
+def _luce_generate_one(decoder, tokenizer, prompt: str, decode_tokens: int, args) -> Dict[str, Any]:
+    input_ids = _prompt_input_ids(tokenizer, prompt, args.context_len)
+
+    decoder.reset()
+    for token_id in input_ids[:-1]:
+        decoder.step(int(token_id))
+    _torch_sync()
+
+    current_token = int(input_ids[-1])
+    generated: List[int] = []
+    _torch_sync()
+    t0 = time.perf_counter()
+    for step in range(decode_tokens):
+        current_token = int(decoder.step(current_token))
+        _torch_sync()
+        if step == 0:
+            t1 = time.perf_counter()
+        generated.append(current_token)
+    _torch_sync()
+    t2 = time.perf_counter()
+
+    return {
+        "token_ids": generated,
+        "ttft_s": t1 - t0,
+        "decode_s": t2 - t0,
+        "peak_memory_bytes": None,
+    }
+
+
+def _run_luce(args, tokenizer) -> RunResult:
+    if not torch.cuda.is_available():
+        return RunResult("luce-megakernel", False, None, None, None, None, None, None, "cuda not available")
+
+    try:
+        _reset_peak_memory()
+        decoder = _load_luce(args)
+    except Exception as exc:
+        return RunResult("luce-megakernel", False, None, None, None, None, None, None, f"load error: {exc}")
+
+    per_prompt = []
+    try:
+        for _ in range(args.warmup_runs):
+            for prompt in args.prompts:
+                _luce_generate_one(decoder, tokenizer, prompt, args.decode_tokens, args)
+        _reset_peak_memory()
+        for prompt in args.prompts:
+            per_prompt.append(_luce_generate_one(decoder, tokenizer, prompt, args.decode_tokens, args))
+    except Exception as exc:
+        return RunResult("luce-megakernel", False, None, None, None, None, None, None, f"run error: {exc}")
+
+    memory_bytes = _max_memory_allocated()
+    token_ids = [p["token_ids"] for p in per_prompt]
+    ttft_s = statistics.mean(p["ttft_s"] for p in per_prompt)
+    total_decode_s = sum(p["decode_s"] for p in per_prompt)
+    decode_toks_per_s = (len(args.prompts) * args.decode_tokens) / total_decode_s
+
+    del decoder
+    torch.cuda.empty_cache()
+
+    return RunResult(
+        "luce-megakernel",
+        True,
+        True,
+        ttft_s,
+        decode_toks_per_s,
+        total_decode_s,
+        memory_bytes,
+        token_ids,
+    )
 
 
 def _load_solution_adapter(args, tokenizer):
@@ -230,7 +339,7 @@ def _adapter_input_ids(adapter, runner, tokenizer, prompt: str, args) -> List[in
     if callable(getattr(adapter, "prepare_prompt", None)):
         input_ids = adapter.prepare_prompt(runner, tokenizer, prompt, args)
     else:
-        input_ids = tokenizer(prompt, return_tensors="pt").input_ids[0].tolist()
+        input_ids = _prompt_input_ids(tokenizer, prompt, args.context_len)
     input_ids = [int(x) for x in input_ids]
     if not input_ids:
         raise ValueError("prompt produced no tokens")
@@ -356,18 +465,18 @@ def _run_solution(args, tokenizer) -> RunResult:
     )
 
 
-def _compare_tokens(hf_tokens: Sequence[Sequence[int]], mega_tokens: Sequence[Sequence[int]], compare_tokens: int) -> tuple[bool, str]:
-    if len(hf_tokens) != len(mega_tokens):
-        return False, f"prompt count mismatch: HF={len(hf_tokens)} Megakernel={len(mega_tokens)}"
-    for prompt_idx, (hf_seq, mega_seq) in enumerate(zip(hf_tokens, mega_tokens)):
-        n = min(compare_tokens, len(hf_seq), len(mega_seq))
+def _compare_tokens(reference_tokens: Sequence[Sequence[int]], mega_tokens: Sequence[Sequence[int]], compare_tokens: int) -> tuple[bool, str]:
+    if len(reference_tokens) != len(mega_tokens):
+        return False, f"prompt count mismatch: reference={len(reference_tokens)} Megakernel={len(mega_tokens)}"
+    for prompt_idx, (ref_seq, mega_seq) in enumerate(zip(reference_tokens, mega_tokens)):
+        n = min(compare_tokens, len(ref_seq), len(mega_seq))
         if n < compare_tokens:
-            return False, f"prompt {prompt_idx}: expected {compare_tokens} tokens, got HF={len(hf_seq)} Megakernel={len(mega_seq)}"
+            return False, f"prompt {prompt_idx}: expected {compare_tokens} tokens, got reference={len(ref_seq)} Megakernel={len(mega_seq)}"
         for token_idx in range(n):
-            if int(hf_seq[token_idx]) != int(mega_seq[token_idx]):
+            if int(ref_seq[token_idx]) != int(mega_seq[token_idx]):
                 return (
                     False,
-                    f"prompt {prompt_idx}, token {token_idx}: HF={hf_seq[token_idx]} Megakernel={mega_seq[token_idx]}",
+                    f"prompt {prompt_idx}, token {token_idx}: reference={ref_seq[token_idx]} Megakernel={mega_seq[token_idx]}",
                 )
     return True, "matched"
 
@@ -401,9 +510,13 @@ def _print_result_table(results: Sequence[RunResult]) -> None:
 
 
 def _parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="Qwen3.5 batch=1 short-context megakernel benchmark vs HuggingFace")
+    parser = argparse.ArgumentParser(description="Qwen3.5 batch=1 short-context megakernel benchmark")
     parser.add_argument("--model-name", default=DEFAULT_MODEL_NAME)
+    parser.add_argument("--reference-backend", choices=("luce", "hf"), default=os.environ.get("REFERENCE_BACKEND", "luce"))
+    parser.add_argument("--luce-dir", default=str(DEFAULT_LUCE_DIR))
+    parser.add_argument("--verbose-luce-load", action="store_true")
     parser.add_argument("--dtype", default=os.environ.get("QWEN_DTYPE", "bfloat16"))
+    parser.add_argument("--context-len", type=int, default=int(os.environ.get("CONTEXT_LEN", "32")))
     parser.add_argument("--decode-tokens", type=int, default=int(os.environ.get("DECODE_TOKENS", "32")))
     parser.add_argument("--compare-tokens", type=int, default=int(os.environ.get("COMPARE_TOKENS", "4")))
     parser.add_argument("--warmup-runs", type=int, default=int(os.environ.get("WARMUP_RUNS", "1")))
@@ -417,6 +530,8 @@ def _parse_args() -> argparse.Namespace:
     args = parser.parse_args()
     if args.decode_tokens < 1:
         parser.error("--decode-tokens must be >= 1")
+    if args.context_len < 0:
+        parser.error("--context-len must be >= 0")
     if args.compare_tokens < 4:
         parser.error("--compare-tokens must be >= 4")
     if args.compare_tokens > args.decode_tokens:
@@ -444,46 +559,53 @@ def main() -> int:
     print(f"Model: {args.model_name}")
     print(f"Dtype: {args.dtype}")
     print(f"Prompts: {len(args.prompts)}")
+    print(f"Context tokens per prompt: {'natural prompt length' if args.context_len == 0 else args.context_len}")
     print(f"Decode tokens per prompt: {args.decode_tokens}")
     print(f"Correctness compare tokens: {args.compare_tokens}")
     print(f"Warmup runs per backend: {args.warmup_runs}")
     print("Decode policy: greedy argmax, do_sample=False, temperature=0.0, top_k=0, top_p=1.0")
     print(f"Seed: {args.seed}")
-    print("Backend reference: HuggingFace")
+    print(f"Reference backend: {args.reference_backend}")
+    if args.reference_backend == "luce":
+        print(f"luce-megakernel path: {Path(args.luce_dir).resolve()}")
     print("Scope: single model, single GPU, no TP, no continuous batching")
     print("Solution interface: separate prefill() and decode() adapter functions")
     print()
 
-    hf_result, tokenizer = _run_hf(args)
-    if not hf_result.supported or tokenizer is None:
-        _print_result_table([hf_result])
+    tokenizer = _load_tokenizer(args.model_name, args.local_files_only)
+    if args.reference_backend == "hf":
+        reference_result, _ = _run_hf(args)
+    else:
+        reference_result = _run_luce(args, tokenizer)
+    if not reference_result.supported:
+        _print_result_table([reference_result])
         print("CORRECT=False")
-        print(f"ERROR=HuggingFace failed: {hf_result.error}")
+        print(f"ERROR=Reference failed: {reference_result.error}")
         return 2
 
     mega_result = _run_solution(args, tokenizer)
     if not mega_result.supported:
-        _print_result_table([hf_result, mega_result])
+        _print_result_table([reference_result, mega_result])
         print("CORRECT=False")
         print(f"ERROR=Megakernel failed: {mega_result.error}")
         return 0 if args.allow_missing_solution else 3
 
-    correct, detail = _compare_tokens(hf_result.token_ids or [], mega_result.token_ids or [], args.compare_tokens)
+    correct, detail = _compare_tokens(reference_result.token_ids or [], mega_result.token_ids or [], args.compare_tokens)
     mega_result.correct = correct
 
-    _print_result_table([hf_result, mega_result])
+    _print_result_table([reference_result, mega_result])
     print()
     print(f"CORRECT={correct}")
     print(f"CORRECT_DETAIL={detail}")
 
-    if hf_result.ttft_s and mega_result.ttft_s:
-        print(f"TTFT_SPEEDUP={hf_result.ttft_s / mega_result.ttft_s:.4f}")
-    if hf_result.decode_toks_per_s and mega_result.decode_toks_per_s:
-        print(f"DECODE_TOKS_PER_S_SPEEDUP={mega_result.decode_toks_per_s / hf_result.decode_toks_per_s:.4f}")
-    if hf_result.total_decode_s and mega_result.total_decode_s:
-        print(f"TOTAL_DECODE_SPEEDUP={hf_result.total_decode_s / mega_result.total_decode_s:.4f}")
+    if reference_result.ttft_s and mega_result.ttft_s:
+        print(f"TTFT_SPEEDUP={reference_result.ttft_s / mega_result.ttft_s:.4f}")
+    if reference_result.decode_toks_per_s and mega_result.decode_toks_per_s:
+        print(f"DECODE_TOKS_PER_S_SPEEDUP={mega_result.decode_toks_per_s / reference_result.decode_toks_per_s:.4f}")
+    if reference_result.total_decode_s and mega_result.total_decode_s:
+        print(f"TOTAL_DECODE_SPEEDUP={reference_result.total_decode_s / mega_result.total_decode_s:.4f}")
 
-    print(f"HF_TOKENS={hf_result.token_ids}")
+    print(f"REFERENCE_TOKENS={reference_result.token_ids}")
     print(f"MEGAKERNEL_TOKENS={mega_result.token_ids}")
 
     return 0 if correct else 1
