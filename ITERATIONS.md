@@ -345,6 +345,31 @@
 - **Analysis:** Major retained speedup. The previous serial depthwise conv dominated the native path after the recurrent update and full-attention improvements; channel-parallel conv preserves token parity and cuts total target decode below 0.9 s.
 - **Next:** Revisit the linear-attention gated RMSNorm with stricter smoke/32-token checks, or profile the new kernel to identify the next bottleneck.
 
+### Iter 20 — Parallel linear gated RMSNorm
+
+- **Hypothesis:** The linear-attention output gated RMSNorm was still serialized over 16 heads. Each head's norm is independent, so one block per head should remove another serial section while avoiding same-address races.
+- **Changes:** Replaced the block0/thread0 head loop with `blockIdx.x < LIN_HEADS` ownership. Each owning block reduces one 128-wide head into shared memory, computes the RMS scale, applies the norm weight and SiLU gate over that head, then uses the existing `grid.sync()` before the output projection.
+- **Smoke:** Clean extension rebuild with `DECODE_TOKENS=4 python3 bench/benchmark.py --model-name Qwen/Qwen3.5-0.8B --prompt 'The capital of France is' --compare-tokens 4`
+  - Correct: True
+  - HuggingFace total decode: 1.1262 s
+  - Target total decode: 0.0291 s
+  - Speedup: 38.6822x
+- **Bench:** `bash scripts/bench.sh iter-20`
+  - Compiled: True
+  - Correct: True under benchmark compare window, with all printed 32-token outputs matching HF
+  - HuggingFace total decode: 7.6020 s
+  - Target total decode: 0.6407 s
+  - Speedup: 11.8644x
+  - Correct detail: matched
+- **Strict compare:** `python3 bench/benchmark.py --decode-tokens 32 --compare-tokens 32`
+  - Correct: True
+  - HuggingFace total decode: 7.7924 s
+  - Target total decode: 0.6325 s
+  - Speedup: 12.3194x
+  - Correct detail: matched
+- **Analysis:** Retained. This retry is robust now that the full-attention norm race and linear conv serialization are fixed, and strict token parity holds through 32 generated tokens.
+- **Next:** Re-profile the new fast path. Remaining candidates are reducing repeated scalar work in the recurrent update or improving LM-head/matvec weight access.
+
 <!-- Template — copy for each new iteration:
 
 ### Iter N — Short title

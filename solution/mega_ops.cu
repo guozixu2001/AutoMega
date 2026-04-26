@@ -267,12 +267,22 @@ __device__ void run_linear_layer(int layer, const int64_t* ptrs, cg::grid_group 
   }
   grid.sync();
 
-  if (blockIdx.x == 0 && threadIdx.x == 0) for (int h = 0; h < LIN_HEADS; ++h) {
+  if (blockIdx.x < LIN_HEADS) {
+    __shared__ float lin_red[256];
+    int h = blockIdx.x;
     int base = h * LIN_D;
     float ss = 0.0f;
-    for (int d = 0; d < LIN_D; ++d) ss = fmaf(attn[base + d], attn[base + d], ss);
-    float scale = rsqrtf(ss / static_cast<float>(LIN_D) + EPS);
-    for (int d = 0; d < LIN_D; ++d) {
+    for (int d = threadIdx.x; d < LIN_D; d += blockDim.x) {
+      ss = fmaf(attn[base + d], attn[base + d], ss);
+    }
+    lin_red[threadIdx.x] = ss;
+    __syncthreads();
+    for (int stride = blockDim.x / 2; stride > 0; stride >>= 1) {
+      if (threadIdx.x < stride) lin_red[threadIdx.x] += lin_red[threadIdx.x + stride];
+      __syncthreads();
+    }
+    float scale = rsqrtf(lin_red[0] / static_cast<float>(LIN_D) + EPS);
+    for (int d = threadIdx.x; d < LIN_D; d += blockDim.x) {
       attn[base + d] = attn[base + d] * scale * bf16_to_float(norm_w, d) * silu(zbuf[base + d]);
     }
   }
