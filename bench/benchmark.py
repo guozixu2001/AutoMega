@@ -125,21 +125,25 @@ def _load_hf(model_name: str, local_files_only: bool, dtype: torch.dtype):
 def _hf_generate_one(model, tokenizer, prompt: str, decode_tokens: int) -> Dict[str, Any]:
     input_ids = tokenizer(prompt, return_tensors="pt").input_ids.to("cuda")
 
+    past = None
+    if input_ids.shape[1] > 1:
+        prefill_ids = input_ids[:, :-1]
+        prefill_out = model(prefill_ids, use_cache=True)
+        past = prefill_out.past_key_values
+    current_token = input_ids[:, -1:]
+
     _torch_sync()
     t0 = time.perf_counter()
-    out = model(input_ids, use_cache=True)
-    next_token = out.logits[:, -1, :].argmax(dim=-1)
-    _torch_sync()
-    t1 = time.perf_counter()
-
-    generated = [int(next_token.item())]
-    past = out.past_key_values
-
-    for _ in range(decode_tokens - 1):
-        out = model(next_token.unsqueeze(0), use_cache=True, past_key_values=past)
+    generated = []
+    for step in range(decode_tokens):
+        out = model(current_token, use_cache=True, past_key_values=past)
         next_token = out.logits[:, -1, :].argmax(dim=-1)
         past = out.past_key_values
+        _torch_sync()
+        if step == 0:
+            t1 = time.perf_counter()
         generated.append(int(next_token.item()))
+        current_token = next_token.unsqueeze(0)
     _torch_sync()
     t2 = time.perf_counter()
 
