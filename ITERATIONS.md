@@ -282,6 +282,25 @@
 - **Analysis:** The 82-block grid is now robust after removing the full-attention norm race. Runtime is effectively tied with Iter 15 and slightly slower than Iter 13's best single run, but keeps the stricter token parity and fills the visible SM count.
 - **Next:** Remaining likely wins need reducing synchronization or serial sections, not just launch geometry. Candidate: make RoPE parallel per element in full-attention layers.
 
+### Iter 17 — Parallel full-attention RoPE
+
+- **Hypothesis:** Full-attention RoPE was computed serially by one thread even though each rotated pair is independent. Parallelizing across Q/K rotation pairs should reduce the remaining scalar work in full-attention layers while using the existing synchronization.
+- **Changes:** Rewrote `apply_rope()` as a grid-parallel loop over the eight query heads and two key heads, one independent rotation pair per thread-strided item. Removed the block0/thread0 guard at the call site.
+- **Smoke:** Clean extension rebuild with `DECODE_TOKENS=4 python3 bench/benchmark.py --model-name Qwen/Qwen3.5-0.8B --prompt 'The capital of France is' --compare-tokens 4`
+  - Correct: True
+  - HuggingFace total decode: 1.1111 s
+  - Target total decode: 0.1909 s
+  - Speedup: 5.8204x
+- **Bench:** `bash scripts/bench.sh iter-17`
+  - Compiled: True
+  - Correct: True under benchmark compare window, with all printed 32-token outputs matching HF
+  - HuggingFace total decode: 7.7067 s
+  - Target total decode: 4.3194 s
+  - Speedup: 1.7842x
+  - Correct detail: matched
+- **Analysis:** New best retained runtime. Although the one-prompt smoke was slower, the full benchmark improved from about 4.38 s to 4.32 s, and strict printed token parity remains intact.
+- **Next:** Consider precomputing RoPE inverse frequencies as constants to avoid repeated `powf`, or target the remaining serial linear-attention conv/gated norm sections carefully.
+
 <!-- Template — copy for each new iteration:
 
 ### Iter N — Short title

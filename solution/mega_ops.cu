@@ -143,33 +143,26 @@ __device__ void rmsnorm_head(float* out, const float* x, const void* w, int base
 }
 
 __device__ void apply_rope(float* q, float* k, int position) {
-  for (int h = 0; h < FULL_HEADS; ++h) {
+  constexpr int ROT_PAIRS = ROT_D / 2;
+  constexpr int Q_PAIRS = FULL_HEADS * ROT_PAIRS;
+  constexpr int K_PAIRS = KV_HEADS * ROT_PAIRS;
+  for (int idx = blockIdx.x * blockDim.x + threadIdx.x; idx < Q_PAIRS + K_PAIRS;
+       idx += blockDim.x * gridDim.x) {
+    bool is_q = idx < Q_PAIRS;
+    int local = is_q ? idx : idx - Q_PAIRS;
+    int h = local / ROT_PAIRS;
+    int i = local - h * ROT_PAIRS;
     int base = h * HEAD_D;
-    for (int i = 0; i < ROT_D / 2; ++i) {
-      float inv = powf(ROPE_THETA, -static_cast<float>(2 * i) / static_cast<float>(ROT_D));
-      float ang = static_cast<float>(position) * inv;
-      float c = cosf(ang);
-      float s = sinf(ang);
-      int i0 = base + i;
-      int i1 = base + i + ROT_D / 2;
-      float q0 = q[i0], q1 = q[i1];
-      q[i0] = q0 * c - q1 * s;
-      q[i1] = q1 * c + q0 * s;
-    }
-  }
-  for (int h = 0; h < KV_HEADS; ++h) {
-    int base = h * HEAD_D;
-    for (int i = 0; i < ROT_D / 2; ++i) {
-      float inv = powf(ROPE_THETA, -static_cast<float>(2 * i) / static_cast<float>(ROT_D));
-      float ang = static_cast<float>(position) * inv;
-      float c = cosf(ang);
-      float s = sinf(ang);
-      int i0 = base + i;
-      int i1 = base + i + ROT_D / 2;
-      float k0 = k[i0], k1 = k[i1];
-      k[i0] = k0 * c - k1 * s;
-      k[i1] = k1 * c + k0 * s;
-    }
+    float inv = powf(ROPE_THETA, -static_cast<float>(2 * i) / static_cast<float>(ROT_D));
+    float ang = static_cast<float>(position) * inv;
+    float c = cosf(ang);
+    float s = sinf(ang);
+    float* buf = is_q ? q : k;
+    int i0 = base + i;
+    int i1 = base + i + ROT_PAIRS;
+    float x0 = buf[i0], x1 = buf[i1];
+    buf[i0] = x0 * c - x1 * s;
+    buf[i1] = x1 * c + x0 * s;
   }
 }
 
@@ -320,7 +313,7 @@ __device__ void run_full_layer(int layer, const int64_t* ptrs, cg::grid_group gr
     rmsnorm_head(zbuf, zbuf, ptr_at(ptrs, FULL_KN + layer), h * HEAD_D);
   }
   grid.sync();
-  if (blockIdx.x == 0 && threadIdx.x == 0) apply_rope(qkv, zbuf, position);
+  apply_rope(qkv, zbuf, position);
   grid.sync();
 
   float* kc = key_cache + static_cast<int64_t>(layer) * MAX_SEQ * KV_HEADS * HEAD_D;
