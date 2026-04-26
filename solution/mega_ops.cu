@@ -26,7 +26,16 @@ constexpr int MAX_SEQ = 128;
 constexpr int GRID_BLOCKS = 82;
 constexpr int WARPS_PER_BLOCK = 8;
 constexpr float EPS = 1.0e-6f;
-constexpr float ROPE_THETA = 10000000.0f;
+
+__device__ __constant__ float ROPE_INV_FREQ[ROT_D / 2] = {
+    1.000000000e+00f, 6.042963902e-01f, 3.651741273e-01f, 2.206734069e-01f,
+    1.333521432e-01f, 8.058421878e-02f, 4.869675252e-02f, 2.942727176e-02f,
+    1.778279410e-02f, 1.074607828e-02f, 6.493816316e-03f, 3.924189758e-03f,
+    2.371373706e-03f, 1.433012570e-03f, 8.659643234e-04f, 5.232991147e-04f,
+    3.162277660e-04f, 1.910952975e-04f, 1.154781985e-04f, 6.978305849e-05f,
+    4.216965034e-05f, 2.548296748e-05f, 1.539926526e-05f, 9.305720409e-06f,
+    5.623413252e-06f, 3.398208329e-06f, 2.053525026e-06f, 1.240937761e-06f,
+    7.498942093e-07f, 4.531583638e-07f, 2.738419634e-07f, 1.654817100e-07f};
 
 enum PtrSlot {
   EMBED = 0,
@@ -153,8 +162,7 @@ __device__ void apply_rope(float* q, float* k, int position) {
     int h = local / ROT_PAIRS;
     int i = local - h * ROT_PAIRS;
     int base = h * HEAD_D;
-    float inv = powf(ROPE_THETA, -static_cast<float>(2 * i) / static_cast<float>(ROT_D));
-    float ang = static_cast<float>(position) * inv;
+    float ang = static_cast<float>(position) * ROPE_INV_FREQ[i];
     float c = cosf(ang);
     float s = sinf(ang);
     float* buf = is_q ? q : k;

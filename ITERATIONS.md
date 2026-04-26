@@ -301,6 +301,25 @@
 - **Analysis:** New best retained runtime. Although the one-prompt smoke was slower, the full benchmark improved from about 4.38 s to 4.32 s, and strict printed token parity remains intact.
 - **Next:** Consider precomputing RoPE inverse frequencies as constants to avoid repeated `powf`, or target the remaining serial linear-attention conv/gated norm sections carefully.
 
+### Iter 18 — Constant-memory RoPE inverse frequencies
+
+- **Hypothesis:** After RoPE was parallelized, every rotated pair still recomputed the same inverse frequency with `powf`. The 32 inverse frequencies are fixed for this model and can be loaded from constant memory instead.
+- **Changes:** Added a `__constant__` 32-float RoPE inverse-frequency table and replaced runtime `powf(ROPE_THETA, ...)` with a table lookup in `apply_rope()`.
+- **Smoke:** Clean extension rebuild with `DECODE_TOKENS=4 python3 bench/benchmark.py --model-name Qwen/Qwen3.5-0.8B --prompt 'The capital of France is' --compare-tokens 4`
+  - Correct: True
+  - HuggingFace total decode: 1.2681 s
+  - Target total decode: 0.1883 s
+  - Speedup: 6.7337x
+- **Bench:** `bash scripts/bench.sh iter-18`
+  - Compiled: True
+  - Correct: True under benchmark compare window, with all printed 32-token outputs matching HF
+  - HuggingFace total decode: 7.6367 s
+  - Target total decode: 4.3146 s
+  - Speedup: 1.7699x
+  - Correct detail: matched
+- **Analysis:** Small but measurable new best over Iter 17. Constant lookup avoids repeated transcendental power work without changing the token trajectory.
+- **Next:** Re-profile or target serial linear-attention convolution/gated norm; be careful because earlier parallel rewrites in that area broke correctness.
+
 <!-- Template — copy for each new iteration:
 
 ### Iter N — Short title
