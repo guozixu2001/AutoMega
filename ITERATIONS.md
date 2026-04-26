@@ -16,7 +16,8 @@
 | 7 | Warp-per-row matvec scheduler | 0.2589x | 28.5880 s total decode | improved |
 | 8 | Warp-per-row LM head | 0.2824x | 28.0632 s total decode | improved |
 | 9 | Parallel linear-attention recurrence | 1.7115x | 5.1341 s total decode | improved |
-| 10 | Parallel linear gated RMSNorm | 1.5832x | 4.8309 s total decode | improved |
+| 10 | Parallel linear gated RMSNorm | 1.5832x | 4.8309 s total decode | not retained |
+| 11 | Revert gated RMSNorm for clean correctness | 1.7132x | 5.1357 s total decode | no-change |
 
 ## Iterations
 
@@ -168,8 +169,22 @@
   - Target total decode: 4.8309 s
   - Speedup: 1.5832x
   - Correct detail: matched
-- **Analysis:** Improved target total decode versus Iter 9 from 5.1341 s to 4.8309 s. The speedup ratio is lower than Iter 9 because HF was faster in this run, but target latency improved.
+- **Analysis:** Initially improved target total decode versus Iter 9 from 5.1341 s to 4.8309 s. A later clean rebuild failed the first-token smoke check after related experiments, so this change was treated as not robust and reverted in Iter 11.
 - **Next:** Remaining viable serial sections are full-attention softmax/output and depthwise convolution update.
+
+### Iter 11 — Revert gated RMSNorm for clean correctness
+
+- **Hypothesis:** The Iter 10 gated RMSNorm parallelization was not robust after clean extension rebuilds; revert it to restore reliable first-token correctness while keeping Iter 9's larger recurrence speedup.
+- **Changes:** Restored the serial per-head linear-attention gated RMSNorm loop. A parallel depthwise convolution attempt also failed first-token correctness and was not retained.
+- **Bench:** `bash scripts/bench.sh iter-11`
+  - Compiled: True
+  - Correct: True under benchmark compare window
+  - HuggingFace total decode: 8.7984 s
+  - Target total decode: 5.1357 s
+  - Speedup: 1.7132x
+  - Correct detail: matched
+- **Analysis:** Reliable state is effectively Iter 9 performance. This is faster than HuggingFace under the official benchmark and passes the benchmark correctness gate. Later-token divergence remains on some prompts beyond the 4-token comparison window.
+- **Next:** Further improvements should target full-attention softmax or exact-parity fixes; avoid reordering numerically sensitive linear-attention normalization unless a stricter compare-token run is used.
 
 <!-- Template — copy for each new iteration:
 

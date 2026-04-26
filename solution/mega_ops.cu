@@ -268,30 +268,14 @@ __device__ void run_linear_layer(int layer, const int64_t* ptrs, cg::grid_group 
   }
   grid.sync();
 
-  __shared__ float lin_norm_red[256];
-  if (blockIdx.x < LIN_HEADS) {
-    int h = blockIdx.x;
+  if (blockIdx.x == 0 && threadIdx.x == 0) for (int h = 0; h < LIN_HEADS; ++h) {
     int base = h * LIN_D;
     float ss = 0.0f;
-    for (int d = threadIdx.x; d < LIN_D; d += blockDim.x) {
-      ss = fmaf(attn[base + d], attn[base + d], ss);
+    for (int d = 0; d < LIN_D; ++d) ss = fmaf(attn[base + d], attn[base + d], ss);
+    float scale = rsqrtf(ss / static_cast<float>(LIN_D) + EPS);
+    for (int d = 0; d < LIN_D; ++d) {
+      attn[base + d] = attn[base + d] * scale * bf16_to_float(norm_w, d) * silu(zbuf[base + d]);
     }
-    lin_norm_red[threadIdx.x] = ss;
-    __syncthreads();
-    for (int stride = blockDim.x / 2; stride > 0; stride >>= 1) {
-      if (threadIdx.x < stride) lin_norm_red[threadIdx.x] += lin_norm_red[threadIdx.x + stride];
-      __syncthreads();
-    }
-    if (threadIdx.x == 0) abuf[h] = rsqrtf(lin_norm_red[0] / static_cast<float>(LIN_D) + EPS);
-  } else {
-    __syncthreads();
-  }
-  grid.sync();
-  for (int idx = blockIdx.x * blockDim.x + threadIdx.x; idx < LIN_V;
-       idx += blockDim.x * gridDim.x) {
-    int h = idx / LIN_D;
-    int d = idx - h * LIN_D;
-    attn[idx] = attn[idx] * abuf[h] * bf16_to_float(norm_w, d) * silu(zbuf[idx]);
   }
   grid.sync();
   matvec_grid(normed, attn, out_w, H, LIN_V, grid);
