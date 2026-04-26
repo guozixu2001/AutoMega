@@ -70,6 +70,24 @@ __device__ __forceinline__ float bf16_to_float(const void* base, int64_t idx) {
   return __bfloat162float(p[idx]);
 }
 
+__device__ __forceinline__ uint4 load_bf16x8(const __nv_bfloat16* p) {
+  uint4 out;
+  asm volatile("ld.global.L1::no_allocate.v4.b32 {%0, %1, %2, %3}, [%4];"
+               : "=r"(out.x), "=r"(out.y), "=r"(out.z), "=r"(out.w)
+               : "l"(reinterpret_cast<const uint4*>(p)));
+  return out;
+}
+
+__device__ __forceinline__ float dot_bf16x8_float(uint4 packed, const float* x, int base) {
+  const __nv_bfloat16* w = reinterpret_cast<const __nv_bfloat16*>(&packed);
+  float sum = 0.0f;
+#pragma unroll
+  for (int j = 0; j < 8; ++j) {
+    sum = fmaf(x[base + j], __bfloat162float(w[j]), sum);
+  }
+  return sum;
+}
+
 __device__ __forceinline__ const void* ptr_at(const int64_t* ptrs, int slot) {
   return reinterpret_cast<const void*>(static_cast<uintptr_t>(ptrs[slot]));
 }
@@ -107,14 +125,15 @@ __device__ float dot_bf16(const float* x, const void* w, int row, int n) {
 
 __device__ void matvec_grid(float* out, const float* x, const void* w, int out_dim, int in_dim,
                             cg::grid_group grid) {
+  const __nv_bfloat16* wb = reinterpret_cast<const __nv_bfloat16*>(w);
   int warp_id = threadIdx.x >> 5;
   int lane = threadIdx.x & 31;
   for (int row = blockIdx.x * WARPS_PER_BLOCK + warp_id; row < out_dim;
        row += gridDim.x * WARPS_PER_BLOCK) {
     float sum = 0.0f;
     int64_t off = static_cast<int64_t>(row) * in_dim;
-    for (int i = lane; i < in_dim; i += 32) {
-      sum = fmaf(x[i], bf16_to_float(w, off + i), sum);
+    for (int i = lane * 8; i < in_dim; i += 32 * 8) {
+      sum += dot_bf16x8_float(load_bf16x8(wb + off + i), x, i);
     }
     sum = warp_sum(sum);
     if (lane == 0) out[row] = sum;

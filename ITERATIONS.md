@@ -549,6 +549,34 @@
 - **Analysis:** Reverted. The structure is correct, but extra shared staging, block-local synchronization, and register pressure erased the recurrent-work reduction in the full benchmark. The restored 512-thread baseline remains faster.
 - **Next:** Avoid another recurrence rewrite unless it also reduces global synchronization or activation format conversion. A narrower target is dense projection memory access and activation representation.
 
+### Iter 29 — Vectorized bf16 matvec weight loads
+
+- **Hypothesis:** Dense projections and LM-adjacent matvecs still issue scalar bf16 weight loads per lane. Loading eight bf16 weights per lane with one 128-bit global load should reduce instruction overhead and improve memory access efficiency without changing the model path.
+- **Changes:** Added a `load_bf16x8` helper using a 128-bit global load and changed `matvec_grid` so each lane accumulates 8 contiguous bf16 weights against 8 float activations per loop step.
+- **Smoke:** Clean extension rebuild with `python3 bench/benchmark.py --decode-tokens 4 --compare-tokens 4 --prompt 'The capital of France is'`
+  - Correct: True against luce reference
+  - luce total decode: 0.0099 s
+  - AutoMega total decode: 0.0207 s
+  - AutoMega decode: 193.22 tok/s
+  - Relative speed: 0.4760x luce
+- **Bench:** `bash scripts/bench.sh iter-29`
+  - Compiled: True
+  - Correct: True against luce reference
+  - luce total decode: 0.2283 s
+  - AutoMega total decode: 0.5101 s
+  - AutoMega decode: 188.19 tok/s
+  - Relative speed: 0.4475x luce
+  - Correct detail: matched
+- **HF verification:** `python3 bench/benchmark.py --reference-backend hf --decode-tokens 4 --compare-tokens 4 --prompt 'The capital of France is'`
+  - Correct: True against HuggingFace
+  - HuggingFace total decode: 0.2308 s
+  - AutoMega total decode: 0.0207 s
+  - AutoMega decode: 193.04 tok/s
+  - Speedup: 11.1388x HF
+  - Correct detail: matched
+- **Analysis:** Retained. Official luce-reference throughput improved from the previous retained range around 180-181 tok/s to 188.19 tok/s. The accumulation order changed, but short HF verification still matches generated tokens.
+- **Next:** With one iteration left in the requested 30-iteration budget, try applying the same 128-bit load pattern to the final LM-head scan, which still uses scalar bf16 loads.
+
 <!-- Template — copy for each new iteration:
 
 ### Iter N — Short title
