@@ -1,5 +1,5 @@
 """
-  python3 generate.py "The capital of France is" --max-new-tokens 32 --show-token-ids
+  python3 generate.py "The capital of France is" --max-new-tokens 16 --show-token-ids
 """
 from __future__ import annotations
 
