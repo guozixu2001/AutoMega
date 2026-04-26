@@ -429,6 +429,25 @@
 - **Analysis:** Retained. This is a small but consistent improvement because it removes repeated transcendental work from the recurrent update without changing synchronization structure.
 - **Next:** Similar precompute for q/k norm scales was previously slower when it added a barrier; it may be worth revisiting only if folded into the same existing post-conv barrier.
 
+### Iter 24 — Reverted q/k in-place normalization
+
+- **Hypothesis:** Recurrent q/k norm scales are still recomputed per value column. Normalizing q/k in-place once per head before the recurrent update might save repeated norm and scale multiplication work, even with one extra grid synchronization.
+- **Changes:** Temporarily added a per-head block reduction to normalize q/k vectors in-place after convolution, then removed q/k scale computation from the recurrent column loop.
+- **Smoke:** Clean extension rebuild with `DECODE_TOKENS=4 python3 bench/benchmark.py --model-name Qwen/Qwen3.5-0.8B --prompt 'The capital of France is' --compare-tokens 4`
+  - Correct: False
+  - Detail: prompt 0 token 0 changed from HF `11751` to megakernel `54087`
+- **Bench:** `bash scripts/bench.sh iter-24`
+  - Compiled: True
+  - Correct: False
+  - Detail: prompt 0 token 0 changed from HF `11751` to megakernel `12`
+- **Restore Bench:** `bash scripts/bench.sh iter-24-restored`
+  - Correct: True under benchmark compare window, with all printed 32-token outputs matching HF
+  - HuggingFace total decode: 7.6873 s
+  - Target total decode: 0.6263 s
+  - Speedup: 12.2746x
+- **Analysis:** Reverted. The changed q/k reduction order and in-place normalized representation were not numerically compatible with the current native path. The restored Iter 23 path remains correct and fast.
+- **Next:** Avoid q/k norm reordering unless preserving the exact serial norm accumulation per column. Remaining viable work is likely around LM-head/matvec scheduling or small launch/reduction cleanup.
+
 <!-- Template — copy for each new iteration:
 
 ### Iter N — Short title
