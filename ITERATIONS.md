@@ -448,6 +448,25 @@
 - **Analysis:** Reverted. The changed q/k reduction order and in-place normalized representation were not numerically compatible with the current native path. The restored Iter 23 path remains correct and fast.
 - **Next:** Avoid q/k norm reordering unless preserving the exact serial norm accumulation per column. Remaining viable work is likely around LM-head/matvec scheduling or small launch/reduction cleanup.
 
+### Iter 25 — Reverted half-warp LM head rows
+
+- **Hypothesis:** The LM head still scans a large vocabulary with one warp per vocab row. Using half a warp per row would let each block evaluate 16 vocab rows instead of 8 and reduce row-sweep count.
+- **Changes:** Temporarily added a half-warp reduction helper and changed only the final LM-head argmax to use 16-lane row groups.
+- **Smoke:** Clean extension rebuild with `DECODE_TOKENS=4 python3 bench/benchmark.py --model-name Qwen/Qwen3.5-0.8B --prompt 'The capital of France is' --compare-tokens 4`
+  - Correct: True
+  - HuggingFace total decode: 1.1014 s
+  - Target total decode: 0.0337 s
+  - Speedup: 32.6437x
+- **Bench:** `bash scripts/bench.sh iter-25`
+  - Compiled: True
+  - Correct: True under benchmark compare window, with all printed 32-token outputs matching HF
+  - HuggingFace total decode: 7.7051 s
+  - Target total decode: 0.7684 s
+  - Speedup: 10.0277x
+  - Correct detail: matched
+- **Analysis:** Reverted. Correctness held, but each row's dot product had twice as many per-lane iterations and the larger row concurrency did not compensate. The retained warp-per-row LM head is faster.
+- **Next:** Keep LM head at one warp per row. Remaining optimization candidates need either better matvec memory access or carefully reducing recurrent q/k scale overhead without changing numerics.
+
 <!-- Template — copy for each new iteration:
 
 ### Iter N — Short title
