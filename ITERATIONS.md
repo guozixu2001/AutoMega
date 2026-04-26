@@ -262,6 +262,26 @@
 - **Analysis:** Runtime is roughly tied with Iter 13 within run noise, but this removes redundant writes and restores exact 32-token parity for the benchmark prompts. The change is retained for correctness robustness.
 - **Next:** Profile the retained kernel again; likely remaining costs are matvec_grid weight bandwidth, LM-head projection, and the linear-attention recurrent update.
 
+### Iter 16 — Fill all SMs with 82 cooperative blocks
+
+- **Hypothesis:** `ncu` reported the retained kernel launched 80 blocks on an 82-SM GPU, giving 0.98 waves/SM and a small launch-statistics underutilization warning. After Iter 15 removed the repeated Q/K norm write race, increasing the cooperative grid to 82 blocks should be robust and may improve coverage.
+- **Profile note:** `ncu --section LaunchStats --section Occupancy --section MemoryWorkloadAnalysis` on Iter 15 showed 152 registers/thread, 16.67% achieved occupancy, 80-block grid, 0.98 waves/SM, and low memory/compute throughput dominated by synchronization/serialization rather than raw bandwidth.
+- **Changes:** Set `GRID_BLOCKS` from 80 to 82.
+- **Smoke:** Clean extension rebuild with `DECODE_TOKENS=4 python3 bench/benchmark.py --model-name Qwen/Qwen3.5-0.8B --prompt 'The capital of France is' --compare-tokens 4`
+  - Correct: True
+  - HuggingFace total decode: 1.1076 s
+  - Target total decode: 0.1873 s
+  - Speedup: 5.9143x
+- **Bench:** `bash scripts/bench.sh iter-16`
+  - Compiled: True
+  - Correct: True under benchmark compare window, with all printed 32-token outputs matching HF
+  - HuggingFace total decode: 7.6011 s
+  - Target total decode: 4.3790 s
+  - Speedup: 1.7358x
+  - Correct detail: matched
+- **Analysis:** The 82-block grid is now robust after removing the full-attention norm race. Runtime is effectively tied with Iter 15 and slightly slower than Iter 13's best single run, but keeps the stricter token parity and fills the visible SM count.
+- **Next:** Remaining likely wins need reducing synchronization or serial sections, not just launch geometry. Candidate: make RoPE parallel per element in full-attention layers.
+
 <!-- Template — copy for each new iteration:
 
 ### Iter N — Short title
