@@ -27,6 +27,7 @@ import argparse
 import dataclasses
 import importlib
 import os
+import random
 import statistics
 import sys
 import time
@@ -46,6 +47,17 @@ DEFAULT_PROMPTS = [
     "Explain overfitting briefly.",
     "List three GPU benefits.",
 ]
+
+
+def _configure_determinism(seed: int) -> None:
+    random.seed(seed)
+    torch.manual_seed(seed)
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed_all(seed)
+    torch.backends.cuda.matmul.allow_tf32 = False
+    torch.backends.cudnn.allow_tf32 = False
+    torch.backends.cudnn.benchmark = False
+    torch.backends.cudnn.deterministic = True
 
 
 @dataclasses.dataclass
@@ -382,6 +394,10 @@ def _parse_args() -> argparse.Namespace:
     parser.add_argument("--dtype", default=os.environ.get("QWEN_DTYPE", "bfloat16"))
     parser.add_argument("--decode-tokens", type=int, default=int(os.environ.get("DECODE_TOKENS", "32")))
     parser.add_argument("--compare-tokens", type=int, default=int(os.environ.get("COMPARE_TOKENS", "4")))
+    parser.add_argument("--seed", type=int, default=int(os.environ.get("QWEN_SEED", "0")))
+    parser.add_argument("--temperature", type=float, default=0.0)
+    parser.add_argument("--top-k", type=int, default=0)
+    parser.add_argument("--top-p", type=float, default=1.0)
     parser.add_argument("--prompt", action="append", dest="prompts", help="Prompt to benchmark; can be passed multiple times")
     parser.add_argument("--local-files-only", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--allow-missing-solution", action="store_true", help="Only run HuggingFace even if solution is missing")
@@ -392,6 +408,12 @@ def _parse_args() -> argparse.Namespace:
         parser.error("--compare-tokens must be >= 4")
     if args.compare_tokens > args.decode_tokens:
         parser.error("--compare-tokens must be <= --decode-tokens")
+    if args.temperature != 0.0:
+        parser.error("benchmark uses deterministic greedy decode; --temperature must be 0.0")
+    if args.top_k != 0:
+        parser.error("benchmark uses deterministic greedy decode; --top-k must be 0")
+    if args.top_p != 1.0:
+        parser.error("benchmark uses deterministic greedy decode; --top-p must be 1.0")
     if args.prompts is None:
         args.prompts = DEFAULT_PROMPTS
     return args
@@ -399,6 +421,7 @@ def _parse_args() -> argparse.Namespace:
 
 def main() -> int:
     args = _parse_args()
+    _configure_determinism(args.seed)
 
     print("=" * 72)
     print("Qwen3.5 Megakernel Benchmark - batch=1 short context")
@@ -408,6 +431,8 @@ def main() -> int:
     print(f"Prompts: {len(args.prompts)}")
     print(f"Decode tokens per prompt: {args.decode_tokens}")
     print(f"Correctness compare tokens: {args.compare_tokens}")
+    print("Decode policy: greedy argmax, do_sample=False, temperature=0.0, top_k=0, top_p=1.0")
+    print(f"Seed: {args.seed}")
     print("Backend reference: HuggingFace")
     print("Scope: single model, single GPU, no TP, no continuous batching")
     print("Solution interface: separate prefill() and decode() adapter functions")
