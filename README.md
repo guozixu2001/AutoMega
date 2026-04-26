@@ -20,6 +20,10 @@ backends. Do not move work outside timing, cache benchmark answers, monkey-patch
 the benchmark, or specialize to fixed prompts.
 
 ## Quick Start
+1. Run `cd AutoMega && codex`
+2. Start Codex/Claude Code: `Follow the instructions in TASK.md`
+
+## Try MegaKernel
 
 Run the standard benchmark:
 
