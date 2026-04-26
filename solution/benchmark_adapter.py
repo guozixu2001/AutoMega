@@ -89,8 +89,8 @@ def load_runner(model_name: str, tokenizer, args) -> Runner:
         recurrent_cache=torch.zeros((24, 16, 128, 128), dtype=torch.float32, device="cuda"),
         key_cache=torch.zeros((24, 128, 2, 256), dtype=torch.float32, device="cuda"),
         value_cache=torch.zeros((24, 128, 2, 256), dtype=torch.float32, device="cuda"),
-        partial_vals=torch.empty((80,), dtype=torch.float32, device="cuda"),
-        partial_idxs=torch.empty((80,), dtype=torch.long, device="cuda"),
+        partial_vals=torch.empty((256,), dtype=torch.float32, device="cuda"),
+        partial_idxs=torch.empty((256,), dtype=torch.long, device="cuda"),
     )
 
 

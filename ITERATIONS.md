@@ -370,6 +370,21 @@
 - **Analysis:** Retained. This retry is robust now that the full-attention norm race and linear conv serialization are fixed, and strict token parity holds through 32 generated tokens.
 - **Next:** Re-profile the new fast path. Remaining candidates are reducing repeated scalar work in the recurrent update or improving LM-head/matvec weight access.
 
+### Iter 21 — Fix partial reduction buffer sizing
+
+- **Hypothesis:** After Iter 16 increased `GRID_BLOCKS` to 82, the LM-head partial reduction buffers in the adapter were still allocated with length 80. This is an out-of-bounds write risk even if it did not visibly fail. Increasing the buffers should preserve behavior and make larger-grid experiments safe.
+- **Profile note:** `ncu` on Iter 20 showed 76 registers/thread and theoretical occupancy of 50%, but only 82 launched blocks. Larger grids may be viable, so the partial buffers need headroom first.
+- **Changes:** Increased `partial_vals` and `partial_idxs` allocation in `solution/benchmark_adapter.py` from 80 to 256 entries.
+- **Bench:** `bash scripts/bench.sh iter-21`
+  - Compiled: True
+  - Correct: True under benchmark compare window, with all printed 32-token outputs matching HF
+  - HuggingFace total decode: 8.9435 s
+  - Target total decode: 0.6415 s
+  - Speedup: 13.9416x
+  - Correct detail: matched
+- **Analysis:** Safety fix retained. Runtime is unchanged relative to Iter 20 within noise, and the adapter no longer underallocates for the current 82-block launch.
+- **Next:** Try increasing the cooperative grid to two or three resident waves, starting with 164 blocks.
+
 <!-- Template — copy for each new iteration:
 
 ### Iter N — Short title
