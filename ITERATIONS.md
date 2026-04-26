@@ -385,6 +385,25 @@
 - **Analysis:** Safety fix retained. Runtime is unchanged relative to Iter 20 within noise, and the adapter no longer underallocates for the current 82-block launch.
 - **Next:** Try increasing the cooperative grid to two or three resident waves, starting with 164 blocks.
 
+### Iter 22 — Try 164 cooperative blocks
+
+- **Hypothesis:** With Iter 20 reducing register pressure to 76 registers/thread, `ncu` reported theoretical capacity for more than one resident block per SM. Launching 164 cooperative blocks may improve achieved occupancy and hide synchronization stalls.
+- **Changes:** Temporarily increased `GRID_BLOCKS` from 82 to 164.
+- **Smoke:** Clean extension rebuild with `DECODE_TOKENS=4 python3 bench/benchmark.py --model-name Qwen/Qwen3.5-0.8B --prompt 'The capital of France is' --compare-tokens 4`
+  - Correct: True
+  - HuggingFace total decode: 1.1241 s
+  - Target total decode: 0.0454 s
+  - Speedup: 24.7508x
+- **Bench:** `bash scripts/bench.sh iter-22`
+  - Compiled: True
+  - Correct: True under benchmark compare window, with all printed 32-token outputs matching HF
+  - HuggingFace total decode: 7.7124 s
+  - Target total decode: 0.9990 s
+  - Speedup: 7.7202x
+  - Correct detail: matched
+- **Analysis:** Regressed sharply versus the retained 82-block result around 0.64 s. The extra cooperative-grid synchronization and more block-level reduction work outweighed any occupancy benefit, so the change was reverted.
+- **Next:** Keep 82 blocks. Focus on reducing per-block work or synchronization count rather than increasing the number of participants.
+
 <!-- Template — copy for each new iteration:
 
 ### Iter N — Short title
