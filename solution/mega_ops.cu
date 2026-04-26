@@ -221,9 +221,8 @@ __device__ void run_linear_layer(int layer, const int64_t* ptrs, cg::grid_group 
   matvec_grid(abuf, normed, b_w, LIN_HEADS, H, grid);
   matvec_grid(abuf + LIN_HEADS, normed, a_w, LIN_HEADS, H, grid);
 
-  if (blockIdx.x == 0 && threadIdx.x == 0) {
-    float* conv = conv_cache + static_cast<int64_t>(layer) * LIN_QKV * 4;
-    for (int c = 0; c < LIN_QKV; ++c) {
+  float* conv = conv_cache + static_cast<int64_t>(layer) * LIN_QKV * 4;
+  for (int c = blockIdx.x * blockDim.x + threadIdx.x; c < LIN_QKV; c += blockDim.x * gridDim.x) {
     conv[c * 4 + 0] = conv[c * 4 + 1];
     conv[c * 4 + 1] = conv[c * 4 + 2];
     conv[c * 4 + 2] = conv[c * 4 + 3];
@@ -231,7 +230,6 @@ __device__ void run_linear_layer(int layer, const int64_t* ptrs, cg::grid_group 
     float v = 0.0f;
     for (int k = 0; k < 4; ++k) v = fmaf(conv[c * 4 + k], bf16_to_float(conv_w, c * 4 + k), v);
     qkv[c] = silu(v);
-    }
   }
   grid.sync();
 

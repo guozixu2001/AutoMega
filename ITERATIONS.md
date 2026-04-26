@@ -320,6 +320,31 @@
 - **Analysis:** Small but measurable new best over Iter 17. Constant lookup avoids repeated transcendental power work without changing the token trajectory.
 - **Next:** Re-profile or target serial linear-attention convolution/gated norm; be careful because earlier parallel rewrites in that area broke correctness.
 
+### Iter 19 — Parallel linear-attention depthwise conv
+
+- **Hypothesis:** The linear-attention depthwise convolution shift and 4-tap dot were serialized over all 6144 QKV channels. Each channel is independent, so distributing channels across the cooperative grid should remove a major scalar bottleneck while preserving the per-channel arithmetic order.
+- **Changes:** Replaced the block0/thread0 loop over `LIN_QKV` convolution channels with a grid-parallel channel loop. Each thread owns independent channels, shifts that channel's 4-entry cache, performs the same 4-tap bf16-weight dot, applies SiLU, and writes `qkv[c]`.
+- **Smoke:** Clean extension rebuild with `DECODE_TOKENS=4 python3 bench/benchmark.py --model-name Qwen/Qwen3.5-0.8B --prompt 'The capital of France is' --compare-tokens 4`
+  - Correct: True
+  - HuggingFace total decode: 1.1217 s
+  - Target total decode: 0.0390 s
+  - Speedup: 28.7412x
+- **Bench:** `bash scripts/bench.sh iter-19`
+  - Compiled: True
+  - Correct: True under benchmark compare window, with all printed 32-token outputs matching HF
+  - HuggingFace total decode: 7.8734 s
+  - Target total decode: 0.8571 s
+  - Speedup: 9.1865x
+  - Correct detail: matched
+- **Strict compare:** `python3 bench/benchmark.py --decode-tokens 32 --compare-tokens 32`
+  - Correct: True
+  - HuggingFace total decode: 7.6397 s
+  - Target total decode: 0.8721 s
+  - Speedup: 8.7598x
+  - Correct detail: matched
+- **Analysis:** Major retained speedup. The previous serial depthwise conv dominated the native path after the recurrent update and full-attention improvements; channel-parallel conv preserves token parity and cuts total target decode below 0.9 s.
+- **Next:** Revisit the linear-attention gated RMSNorm with stricter smoke/32-token checks, or profile the new kernel to identify the next bottleneck.
+
 <!-- Template — copy for each new iteration:
 
 ### Iter N — Short title
