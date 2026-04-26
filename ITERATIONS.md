@@ -515,6 +515,40 @@
 - **Analysis:** Reverted. The wider block reduced row-sweep count but increased synchronization/reduction cost and likely lowered occupancy enough to regress decode throughput. The 512-thread version remains the best retained baseline.
 - **Next:** Re-profile the retained 512-thread kernel and compare hot regions with luce before attempting further structural changes.
 
+### Iter 28 — Reverted warp-cooperative DeltaNet recurrence
+
+- **Profile:** `ncu --target-processes all --kernel-name qwen35_token_kernel --launch-count 1 --section SpeedOfLight --section LaunchStats --section Occupancy`
+  - Kernel duration: 5.88 ms for one profiled decode token
+  - Compute throughput: 17.43%
+  - DRAM throughput: 28.97%
+  - Registers/thread: 70
+  - Achieved occupancy: 33.33%, one block wave per SM
+- **Hypothesis:** The DeltaNet recurrence recomputes q/k norms for every value dimension and scans state serially per value. Assigning one block per head and using each warp to update several value columns should reduce repeated scalar work and mirror the luce recurrent strategy while preserving the current decay-before-kv math.
+- **Changes:** Temporarily rewrote the recurrent update for blocks 0-15 to stage q/k/v in shared memory, normalize q/k once per head, compute `k dot q` once, and update state/value outputs warp-cooperatively.
+- **Smoke:** Clean extension rebuild with `python3 bench/benchmark.py --decode-tokens 4 --compare-tokens 4 --prompt 'The capital of France is'`
+  - Correct: True against luce reference
+  - luce total decode: 0.0098 s
+  - AutoMega total decode: 0.0218 s
+  - AutoMega decode: 183.75 tok/s
+  - Relative speed: 0.4504x luce
+- **Bench:** `bash scripts/bench.sh iter-28`
+  - Compiled: True
+  - Correct: True against luce reference
+  - luce total decode: 0.2281 s
+  - AutoMega total decode: 0.5353 s
+  - AutoMega decode: 179.33 tok/s
+  - Relative speed: 0.4262x luce
+  - Correct detail: matched
+- **Restore Bench:** `bash scripts/bench.sh iter-28-restored`
+  - Correct: True against luce reference
+  - luce total decode: 0.2286 s
+  - AutoMega total decode: 0.5293 s
+  - AutoMega decode: 181.37 tok/s
+  - Relative speed: 0.4318x luce
+  - Correct detail: matched
+- **Analysis:** Reverted. The structure is correct, but extra shared staging, block-local synchronization, and register pressure erased the recurrent-work reduction in the full benchmark. The restored 512-thread baseline remains faster.
+- **Next:** Avoid another recurrence rewrite unless it also reduces global synchronization or activation format conversion. A narrower target is dense projection memory access and activation representation.
+
 <!-- Template — copy for each new iteration:
 
 ### Iter N — Short title
