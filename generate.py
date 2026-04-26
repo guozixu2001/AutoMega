@@ -1,6 +1,10 @@
+"""
+  python3 generate.py "The capital of France is" --max-new-tokens 32 --show-token-ids
+"""
 from __future__ import annotations
 
 import argparse
+import random
 import sys
 import time
 from pathlib import Path
@@ -39,6 +43,17 @@ def _parse_dtype(name: str) -> torch.dtype:
 def _sync() -> None:
     if torch.cuda.is_available():
         torch.cuda.synchronize()
+
+
+def configure_determinism(seed: int) -> None:
+    random.seed(seed)
+    torch.manual_seed(seed)
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed_all(seed)
+    torch.backends.cuda.matmul.allow_tf32 = False
+    torch.backends.cudnn.allow_tf32 = False
+    torch.backends.cudnn.benchmark = False
+    torch.backends.cudnn.deterministic = True
 
 
 @torch.inference_mode()
@@ -127,6 +142,10 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--model-name", default="Qwen/Qwen3.5-0.8B")
     parser.add_argument("--max-new-tokens", type=int, default=32)
     parser.add_argument("--dtype", default="bfloat16")
+    parser.add_argument("--seed", type=int, default=0)
+    parser.add_argument("--temperature", type=float, default=0.0)
+    parser.add_argument("--top-k", type=int, default=0)
+    parser.add_argument("--top-p", type=float, default=1.0)
     parser.add_argument("--local-files-only", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--show-token-ids", action="store_true")
     args = parser.parse_args()
@@ -135,6 +154,12 @@ def parse_args() -> argparse.Namespace:
         parser.error("provide a prompt as a positional argument or with --prompt")
     if args.max_new_tokens < 1:
         parser.error("--max-new-tokens must be >= 1")
+    if args.temperature != 0.0:
+        parser.error("this script uses deterministic greedy decode; --temperature must be 0.0")
+    if args.top_k != 0:
+        parser.error("this script uses deterministic greedy decode; --top-k must be 0")
+    if args.top_p != 1.0:
+        parser.error("this script uses deterministic greedy decode; --top-p must be 1.0")
     return args
 
 
@@ -143,6 +168,7 @@ def main() -> int:
     if not torch.cuda.is_available():
         print("ERROR: CUDA is required.", file=sys.stderr)
         return 2
+    configure_determinism(args.seed)
 
     tokenizer = AutoTokenizer.from_pretrained(args.model_name, local_files_only=args.local_files_only)
 
@@ -150,6 +176,8 @@ def main() -> int:
     print(f"Dtype: {args.dtype}")
     print(f"Max new tokens: {args.max_new_tokens}")
     print(f"Prompt: {args.prompt!r}")
+    print("Decode policy: greedy argmax, do_sample=False, temperature=0.0, top_k=0, top_p=1.0")
+    print(f"Seed: {args.seed}")
     print()
 
     hf_tokens, hf_s = generate_hf(args.model_name, tokenizer, args.prompt, args.max_new_tokens, args)
