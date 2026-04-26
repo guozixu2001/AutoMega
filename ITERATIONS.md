@@ -18,6 +18,7 @@
 | 9 | Parallel linear-attention recurrence | 1.7115x | 5.1341 s total decode | improved |
 | 10 | Parallel linear gated RMSNorm | 1.5832x | 4.8309 s total decode | not retained |
 | 11 | Revert gated RMSNorm for clean correctness | 1.7132x | 5.1357 s total decode | no-change |
+| 12 | Register cap reverted | 1.4689x | 5.1322 s total decode | failed |
 
 ## Iterations
 
@@ -185,6 +186,22 @@
   - Correct detail: matched
 - **Analysis:** Reliable state is effectively Iter 9 performance. This is faster than HuggingFace under the official benchmark and passes the benchmark correctness gate. Later-token divergence remains on some prompts beyond the 4-token comparison window.
 - **Next:** Further improvements should target full-attention softmax or exact-parity fixes; avoid reordering numerically sensitive linear-attention normalization unless a stricter compare-token run is used.
+
+### Iter 12 — Register cap reverted
+
+- **Hypothesis:** `ncu` on the retained kernel reported 150 registers/thread and 16.7% occupancy, so capping registers might improve occupancy enough to offset spills.
+- **Changes:** Temporarily added `--maxrregcount=96` to the CUDA extension build flags.
+- **Bench:** `bash scripts/bench.sh iter-12`
+  - Compiled: True
+  - Correct: False
+  - Detail: prompt 0 token 0 changed from HF `11751` to megakernel `279`
+- **Restore Bench:** `bash scripts/bench.sh iter-12-restored`
+  - Correct: True under benchmark compare window
+  - HuggingFace total decode: 7.5385 s
+  - Target total decode: 5.1322 s
+  - Speedup: 1.4689x
+- **Analysis:** Register capping broke correctness on the official benchmark and was reverted. The restored retained state remains correct and faster than HuggingFace.
+- **Next:** No low-risk compiler flag changes remain; further speedups require deeper rewrites of full-attention softmax or exact-parity work.
 
 <!-- Template — copy for each new iteration:
 
