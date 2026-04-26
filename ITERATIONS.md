@@ -404,6 +404,31 @@
 - **Analysis:** Regressed sharply versus the retained 82-block result around 0.64 s. The extra cooperative-grid synchronization and more block-level reduction work outweighed any occupancy benefit, so the change was reverted.
 - **Next:** Keep 82 blocks. Focus on reducing per-block work or synchronization count rather than increasing the number of participants.
 
+### Iter 23 — Precompute linear recurrent beta/decay
+
+- **Hypothesis:** The GatedDeltaNet recurrent update recomputed each head's `beta` and `decay` for every value column, including repeated `exp` and `softplus` work. Computing them once per head inside the existing post-conv synchronization window should reduce scalar math without adding a barrier.
+- **Changes:** During the parallel conv phase, store one `beta` and one `decay` per linear-attention head in `mlp_gate` scratch. The recurrent update now reads those cached values instead of recomputing them per `(head, value_dim)` column.
+- **Smoke:** Clean extension rebuild with `DECODE_TOKENS=4 python3 bench/benchmark.py --model-name Qwen/Qwen3.5-0.8B --prompt 'The capital of France is' --compare-tokens 4`
+  - Correct: True
+  - HuggingFace total decode: 1.1144 s
+  - Target total decode: 0.0279 s
+  - Speedup: 39.9468x
+- **Bench:** `bash scripts/bench.sh iter-23`
+  - Compiled: True
+  - Correct: True under benchmark compare window, with all printed 32-token outputs matching HF
+  - HuggingFace total decode: 7.5714 s
+  - Target total decode: 0.6176 s
+  - Speedup: 12.2598x
+  - Correct detail: matched
+- **Strict compare:** `python3 bench/benchmark.py --decode-tokens 32 --compare-tokens 32`
+  - Correct: True
+  - HuggingFace total decode: 7.6151 s
+  - Target total decode: 0.6118 s
+  - Speedup: 12.4460x
+  - Correct detail: matched
+- **Analysis:** Retained. This is a small but consistent improvement because it removes repeated transcendental work from the recurrent update without changing synchronization structure.
+- **Next:** Similar precompute for q/k norm scales was previously slower when it added a barrier; it may be worth revisiting only if folded into the same existing post-conv barrier.
+
 <!-- Template — copy for each new iteration:
 
 ### Iter N — Short title

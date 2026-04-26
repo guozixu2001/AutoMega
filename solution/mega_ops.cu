@@ -231,6 +231,11 @@ __device__ void run_linear_layer(int layer, const int64_t* ptrs, cg::grid_group 
     for (int k = 0; k < 4; ++k) v = fmaf(conv[c * 4 + k], bf16_to_float(conv_w, c * 4 + k), v);
     qkv[c] = silu(v);
   }
+  for (int h = blockIdx.x * blockDim.x + threadIdx.x; h < LIN_HEADS; h += blockDim.x * gridDim.x) {
+    mlp_gate[h] = 1.0f / (1.0f + __expf(-abuf[h]));
+    float g = -__expf(bf16_to_float(alog_w, h)) * softplus(abuf[LIN_HEADS + h] + bf16_to_float(dt_w, h));
+    mlp_gate[LIN_HEADS + h] = __expf(g);
+  }
   grid.sync();
 
   float* state = recurrent_cache + static_cast<int64_t>(layer) * LIN_HEADS * LIN_D * LIN_D;
@@ -249,9 +254,8 @@ __device__ void run_linear_layer(int layer, const int64_t* ptrs, cg::grid_group 
     }
     qn = rsqrtf(qn + EPS) * rsqrtf(static_cast<float>(LIN_D));
     kn = rsqrtf(kn + EPS);
-    float beta = 1.0f / (1.0f + __expf(-abuf[h]));
-    float g = -__expf(bf16_to_float(alog_w, h)) * softplus(abuf[LIN_HEADS + h] + bf16_to_float(dt_w, h));
-    float decay = __expf(g);
+    float beta = mlp_gate[h];
+    float decay = mlp_gate[LIN_HEADS + h];
     float* s = state + h * LIN_D * LIN_D;
     float kv_mem = 0.0f;
     for (int d = 0; d < LIN_D; ++d) {
