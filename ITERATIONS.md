@@ -487,6 +487,34 @@
 - **Analysis:** Retained. This is a clear improvement over the previous luce-reference baseline around 154 tok/s / 0.6230 s / 0.3666x luce. Wider blocks improved dense matvec and LM-head row scheduling enough to offset larger per-block reductions.
 - **Next:** Re-profile the 512-thread kernel; remaining gap to luce is still large, likely in recurrent-state update strategy and dense projection organization.
 
+### Iter 27 — Reverted 1024-thread cooperative blocks
+
+- **Hypothesis:** Increasing from 512 to 1024 threads/block would double the warp row groups per cooperative block, reducing dense matvec and LM-head row-sweep work further.
+- **Changes:** Temporarily changed `THREADS_PER_BLOCK` from 512 to 1024, leaving the 82-block cooperative grid unchanged.
+- **Smoke:** Clean extension rebuild with `python3 bench/benchmark.py --decode-tokens 4 --compare-tokens 4 --prompt 'The capital of France is'`
+  - Correct: True against luce reference
+  - luce total decode: 0.0098 s
+  - AutoMega total decode: 0.0233 s
+  - AutoMega decode: 171.53 tok/s
+  - Relative speed: 0.4188x luce
+- **Bench:** `bash scripts/bench.sh iter-27`
+  - Compiled: True
+  - Correct: True against luce reference
+  - luce total decode: 0.2278 s
+  - AutoMega total decode: 0.5777 s
+  - AutoMega decode: 166.18 tok/s
+  - Relative speed: 0.3943x luce
+  - Correct detail: matched
+- **Restore Bench:** `bash scripts/bench.sh iter-27-restored`
+  - Correct: True against luce reference
+  - luce total decode: 0.2286 s
+  - AutoMega total decode: 0.5314 s
+  - AutoMega decode: 180.64 tok/s
+  - Relative speed: 0.4302x luce
+  - Correct detail: matched
+- **Analysis:** Reverted. The wider block reduced row-sweep count but increased synchronization/reduction cost and likely lowered occupancy enough to regress decode throughput. The 512-thread version remains the best retained baseline.
+- **Next:** Re-profile the retained 512-thread kernel and compare hot regions with luce before attempting further structural changes.
+
 <!-- Template — copy for each new iteration:
 
 ### Iter N — Short title
