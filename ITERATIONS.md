@@ -467,6 +467,26 @@
 - **Analysis:** Reverted. Correctness held, but each row's dot product had twice as many per-lane iterations and the larger row concurrency did not compensate. The retained warp-per-row LM head is faster.
 - **Next:** Keep LM head at one warp per row. Remaining optimization candidates need either better matvec memory access or carefully reducing recurrent q/k scale overhead without changing numerics.
 
+### Iter 26 — 512-thread cooperative blocks
+
+- **Hypothesis:** The retained kernel used 256 threads/block and 8 warp-per-row groups per block, while the luce reference uses wider blocks. Increasing to 512 threads/block gives 16 warp row groups per block for matvecs and LM-head rows, reducing row-sweep work without increasing the cooperative grid size.
+- **Changes:** Added `THREADS_PER_BLOCK=512`, set `WARPS_PER_BLOCK=16`, launched the token kernel with 512 threads, and expanded all shared reduction arrays from fixed 256 entries to `THREADS_PER_BLOCK`.
+- **Smoke:** Clean extension rebuild with `python3 bench/benchmark.py --decode-tokens 4 --compare-tokens 4 --prompt 'The capital of France is'`
+  - Correct: True against luce reference
+  - luce total decode: 0.0097 s
+  - AutoMega total decode: 0.0215 s
+  - Relative speed: 0.4539x luce
+- **Bench:** `bash scripts/bench.sh iter-26`
+  - Compiled: True
+  - Correct: True against luce reference
+  - luce total decode: 0.2282 s
+  - AutoMega total decode: 0.5329 s
+  - AutoMega decode: 180.13 tok/s
+  - Relative speed: 0.4282x luce
+  - Correct detail: matched
+- **Analysis:** Retained. This is a clear improvement over the previous luce-reference baseline around 154 tok/s / 0.6230 s / 0.3666x luce. Wider blocks improved dense matvec and LM-head row scheduling enough to offset larger per-block reductions.
+- **Next:** Re-profile the 512-thread kernel; remaining gap to luce is still large, likely in recurrent-state update strategy and dense projection organization.
+
 <!-- Template — copy for each new iteration:
 
 ### Iter N — Short title

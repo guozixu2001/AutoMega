@@ -24,7 +24,8 @@ constexpr int HEAD_D = 256;
 constexpr int ROT_D = 64;
 constexpr int MAX_SEQ = 128;
 constexpr int GRID_BLOCKS = 82;
-constexpr int WARPS_PER_BLOCK = 8;
+constexpr int THREADS_PER_BLOCK = 512;
+constexpr int WARPS_PER_BLOCK = THREADS_PER_BLOCK / 32;
 constexpr float EPS = 1.0e-6f;
 
 __device__ __constant__ float ROPE_INV_FREQ[ROT_D / 2] = {
@@ -89,7 +90,7 @@ __device__ __forceinline__ float warp_sum(float v) {
 }
 
 __device__ float dot_bf16(const float* x, const void* w, int row, int n) {
-  __shared__ float red[256];
+  __shared__ float red[THREADS_PER_BLOCK];
   float sum = 0.0f;
   int64_t off = static_cast<int64_t>(row) * n;
   for (int i = threadIdx.x; i < n; i += blockDim.x) {
@@ -122,7 +123,7 @@ __device__ void matvec_grid(float* out, const float* x, const void* w, int out_d
 }
 
 __device__ void rmsnorm(float* out, const float* x, const void* w, int n) {
-  __shared__ float red[256];
+  __shared__ float red[THREADS_PER_BLOCK];
   float ss = 0.0f;
   for (int i = threadIdx.x; i < n; i += blockDim.x) ss = fmaf(x[i], x[i], ss);
   red[threadIdx.x] = ss;
@@ -137,7 +138,7 @@ __device__ void rmsnorm(float* out, const float* x, const void* w, int n) {
 }
 
 __device__ void rmsnorm_head(float* out, const float* x, const void* w, int base) {
-  __shared__ float red[256];
+  __shared__ float red[THREADS_PER_BLOCK];
   float ss = 0.0f;
   for (int i = threadIdx.x; i < HEAD_D; i += blockDim.x) ss = fmaf(x[base + i], x[base + i], ss);
   red[threadIdx.x] = ss;
@@ -272,7 +273,7 @@ __device__ void run_linear_layer(int layer, const int64_t* ptrs, cg::grid_group 
   grid.sync();
 
   if (blockIdx.x < LIN_HEADS) {
-    __shared__ float lin_red[256];
+    __shared__ float lin_red[THREADS_PER_BLOCK];
     int h = blockIdx.x;
     int base = h * LIN_D;
     float ss = 0.0f;
@@ -345,7 +346,7 @@ __device__ void run_full_layer(int layer, const int64_t* ptrs, cg::grid_group gr
   }
   grid.sync();
 
-  __shared__ float full_red[256];
+  __shared__ float full_red[THREADS_PER_BLOCK];
   if (blockIdx.x < FULL_HEADS) {
     int h = blockIdx.x;
     int kvh = h / 4;
@@ -533,6 +534,6 @@ void qwen35_token(torch::Tensor token,
       &conv_cache_p, &recurrent_cache_p, &key_cache_p, &value_cache_p,
       &partial_vals_p, &partial_idxs_p, &out_token_p};
   cudaLaunchCooperativeKernel(reinterpret_cast<void*>(qwen35_token_kernel),
-                              dim3(GRID_BLOCKS), dim3(256), kernel_args, 0, stream);
+                              dim3(GRID_BLOCKS), dim3(THREADS_PER_BLOCK), kernel_args, 0, stream);
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
