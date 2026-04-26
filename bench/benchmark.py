@@ -167,6 +167,10 @@ def _run_hf(args) -> tuple[RunResult, Any]:
 
     per_prompt = []
     try:
+        for _ in range(args.warmup_runs):
+            for prompt in args.prompts:
+                _hf_generate_one(model, tokenizer, prompt, args.decode_tokens)
+        _reset_peak_memory()
         for prompt in args.prompts:
             per_prompt.append(_hf_generate_one(model, tokenizer, prompt, args.decode_tokens))
     except Exception as exc:
@@ -321,6 +325,10 @@ def _run_solution(args, tokenizer) -> RunResult:
 
     per_prompt = []
     try:
+        for _ in range(args.warmup_runs):
+            for prompt in args.prompts:
+                _solution_generate_one(adapter, runner, tokenizer, prompt, args.decode_tokens, args)
+        _reset_peak_memory()
         for prompt in args.prompts:
             per_prompt.append(_solution_generate_one(adapter, runner, tokenizer, prompt, args.decode_tokens, args))
     except Exception as exc:
@@ -398,6 +406,7 @@ def _parse_args() -> argparse.Namespace:
     parser.add_argument("--dtype", default=os.environ.get("QWEN_DTYPE", "bfloat16"))
     parser.add_argument("--decode-tokens", type=int, default=int(os.environ.get("DECODE_TOKENS", "32")))
     parser.add_argument("--compare-tokens", type=int, default=int(os.environ.get("COMPARE_TOKENS", "4")))
+    parser.add_argument("--warmup-runs", type=int, default=int(os.environ.get("WARMUP_RUNS", "1")))
     parser.add_argument("--seed", type=int, default=int(os.environ.get("QWEN_SEED", "0")))
     parser.add_argument("--temperature", type=float, default=0.0)
     parser.add_argument("--top-k", type=int, default=0)
@@ -412,6 +421,8 @@ def _parse_args() -> argparse.Namespace:
         parser.error("--compare-tokens must be >= 4")
     if args.compare_tokens > args.decode_tokens:
         parser.error("--compare-tokens must be <= --decode-tokens")
+    if args.warmup_runs < 0:
+        parser.error("--warmup-runs must be >= 0")
     if args.temperature != 0.0:
         parser.error("benchmark uses deterministic greedy decode; --temperature must be 0.0")
     if args.top_k != 0:
@@ -435,6 +446,7 @@ def main() -> int:
     print(f"Prompts: {len(args.prompts)}")
     print(f"Decode tokens per prompt: {args.decode_tokens}")
     print(f"Correctness compare tokens: {args.compare_tokens}")
+    print(f"Warmup runs per backend: {args.warmup_runs}")
     print("Decode policy: greedy argmax, do_sample=False, temperature=0.0, top_k=0, top_p=1.0")
     print(f"Seed: {args.seed}")
     print("Backend reference: HuggingFace")
